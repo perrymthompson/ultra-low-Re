@@ -1,0 +1,1638 @@
+"""
+Screen and rank Selig-format airfoils with parallel XFOIL polars.
+
+Purpose
+-------
+Stage 1 runs one polar per .dat member, at Re=60,000 by default. A polar with
+any physically implausible row is rejected as a whole. A profile passes when
+its accepted polar has data and a positive peak CL/CD. The highest
+25% of passing profiles are shortlisted by default, rounded up.
+
+Stage 2 runs 11 Reynolds sweeps (10,000 through 110,000) for that shortlist.
+Its score combines 60% peak CL/CD, 20% summed per-Re peak CL/CD at 10k-70k,
+10% sensitivity at plus/minus 3 degrees, and 10% peak CL. Metrics are min-max
+normalized among eligible profiles; a smaller sensitivity drop is better.
+Eligibility requires a positive peak and every 10k-70k sweep; 80k-110k sweeps
+may be missing.
+XFOIL runs as a separate process for each airfoil/Re task. Threads dispatch
+those processes, and each task uses its own temporary directory.
+
+Inputs
+------
+- coord_seligFmt.zip in the directory containing this script; nested .dat members
+  are accepted unless any path component is hidden or named __MACOSX.
+- xfoil.exe in the same directory, or on system PATH if not found there.
+
+Options and resume behavior
+---------------------------
+--stage chooses 1, 2, or both (default). --stage1-re changes the screening Re,
+--keep-pct changes the percentage of passing profiles, and --shortlist supplies
+the Stage 2 member-name list. In a combined run, a supplied --shortlist overrides
+the generated list for Stage 2. --workers defaults to the logical CPU count
+(or 4 if unavailable); --timeout defaults to 60 seconds per XFOIL process.
+--limit restricts readable ZIP members before Stage 2 shortlist filtering.
+
+Stage 1 resumes matching member names only when the stored screening Re matches;
+Stage 2 resumes matching shortlisted member names. Neither checkpoint verifies
+input bytes, timeout, or XFOIL version. Use --no-resume to recalculate after
+changing those inputs or settings; it resets the selected stages' checkpoints
+and the shared error log. A Stage 2-only run requires an existing shortlist.
+
+CLI usage
+---------
+  python rank_aerofoil.py --limit 10 --workers 8
+  python rank_aerofoil.py --stage 1 --stage1-re 60000 --keep-pct 25
+  python rank_aerofoil.py --stage 2 --shortlist stage1_shortlist.txt
+  python rank_aerofoil.py --stage both --timeout 60 --no-resume
+
+Outputs
+-------
+- stage1_checkpoint.jsonl: one raw Stage 1 result per completed profile.
+- stage1_prefilter.csv: all screened profiles ranked by convergence and peak.
+- stage1_shortlist.txt: selected ZIP member names, one per line.
+- checkpoint_results.jsonl: raw Stage 2 metrics, without full polar tables.
+- airfoil_rankings.csv: normalized Stage 2 metrics and composite rankings.
+- top10_polars/: filtered polar CSVs rerun for up to ten eligible profiles.
+- run_errors.log: execution diagnostics, metric flags, and reported issues.
+
+The Stage 1 CSV and new checkpoint entries use Reynolds-neutral metric names;
+stage1_re identifies the actual screening Re. The CSV metric columns are
+max_cl_cd, opt_alpha, and converged, replacing their former *_50k names.
+Older checkpoint entries with legacy names are still accepted, without
+rewriting the existing file.
+Changing the Stage 1 Re causes prior results at another Re to be recalculated.
+A Stage 2-only run uses its existing shortlist, so run Stage 1 again to update
+that shortlist. Top-ten polars are rerun, not recovered from checkpoints, so
+their metrics can differ from the ranking; discrepancies are reported. Logging
+requires a writable run_errors.log in the script directory.
+"""
+
+# Future annotations keep result and mapping type hints independent of the
+# interpreter's ability to evaluate forward references while the script runs.
+from __future__ import annotations
+
+# Standard-library imports provide CLI parsing, thread dispatch, ZIP access,
+# process execution, checkpoint I/O, metric math, and temporary work directories.
+import argparse
+import concurrent.futures
+import csv
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+import zipfile
+from pathlib import Path
+from typing import Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, TextIO, Tuple
+
+
+# Resolve all persistent inputs and outputs from the script's own directory.
+# This prevents shell working-directory changes from selecting another ZIP,
+# executable, checkpoint, or log.
+SCRIPT_DIR = Path(__file__).resolve().parent
+# Inputs and outputs are anchored to the script directory, not the current shell.
+XFOIL_ENV_NAME = "xfoil.exe"
+ZIP_NAME = "coord_seligFmt.zip"
+CHECKPOINT_NAME = "checkpoint_results.jsonl"
+STAGE1_CHECKPOINT_NAME = "stage1_checkpoint.jsonl"
+STAGE1_RANKING_NAME = "stage1_prefilter.csv"
+STAGE1_SHORTLIST_NAME = "stage1_shortlist.txt"
+RANKING_NAME = "airfoil_rankings.csv"
+ERROR_LOG_NAME = "run_errors.log"
+# The full search and the lower-Re sum deliberately use different Re ranges.
+RE_VALUES = tuple(range(10_000, 110_001, 10_000))
+SUM_RE_VALUES = tuple(range(10_000, 70_001, 10_000))
+POLAR_FILENAME = "polar.pol"
+
+
+# Polar keys are rounded angles; records retain the original alpha, CL, and CD.
+# Result is a checkpoint- and CSV-compatible dictionary rather than a formal class.
+Result = Dict[str, object]
+# A polar record stores the original XFOIL alpha together with its CL and CD.
+PolarRecord = Tuple[float, float, float]
+# Polars index accepted angle records beneath the Reynolds number that produced them.
+Polars = Dict[int, Dict[float, PolarRecord]]
+# Members store a ZIP pathname and the exact Selig-format bytes supplied to XFOIL.
+Members = Sequence[Tuple[str, bytes]]
+# A task result ties every worker output back to its ZIP member and Reynolds number.
+TaskResult = Tuple[str, int, Optional[Dict[float, PolarRecord]], List[str], str]
+
+
+def resolve_xfoil(script_dir: Path) -> Optional[Path]:
+    """Resolve an absolute path to xfoil.exe.
+
+    Parameters
+    ----------
+    script_dir : Path
+        Directory containing this script and, preferably, xfoil.exe.
+
+    Returns
+    -------
+    Optional[Path]
+        Absolute executable path, or None if no executable can be found.
+
+    Edge Cases
+    ----------
+    Relative PATH entries are converted to absolute locations where possible.
+    """
+    # Prefer the documented same-directory executable so workers are deterministic.
+    local = script_dir / XFOIL_ENV_NAME
+    if local.is_file():
+        return local.resolve()
+
+    # shutil.which also searches system PATH and supports executable extensions.
+    found = shutil.which(XFOIL_ENV_NAME)
+    if found:
+        return Path(found).resolve()
+
+    # Explicit None lets the caller record a clear configuration error.
+    return None
+
+
+def build_xfoil_commands(reynolds: int) -> str:
+    """Build the exact split positive/negative XFOIL command protocol.
+
+    Parameters
+    ----------
+    reynolds : int
+        Reynolds number for this viscous polar.
+
+    Returns
+    -------
+    str
+        Commands with blank lines and PACC state transitions.
+
+    Edge Cases
+    ----------
+    Each invocation loads foil.dat, produces one local polar.pol, and exits.
+    """
+    # Blank commands exit XFOIL submenus or accept its default filenames.
+    commands = [
+        # Disable plotting, then load and repanel the task's isolated foil.dat.
+        "PLOP",
+        "G",
+        "",
+        "LOAD foil.dat",
+        "PANE",
+        # Enter viscous operation, set the requested Re and VPAR N value.
+        "OPER",
+        "VISC {}".format(reynolds),
+        "VPAR",
+        "N 9",
+        "",
+        "ITER 200",
+        # PACC starts recording before the positive and negative angle sweeps.
+        "PACC",
+        POLAR_FILENAME,
+        "",
+        "ASEQ 0 12 0.5",
+        # Reset the boundary-layer state before sweeping towards negative alpha.
+        "INIT",
+        "ASEQ 0 -8 -0.5",
+        # Toggle PACC off and quit the process.
+        "PACC",
+        "",
+        "QUIT",
+    ]
+    # Trailing newline causes XFOIL to consume every menu command completely.
+    return "\n".join(commands) + "\n"
+
+
+def parse_polar(text: str) -> Dict[float, Tuple[float, float, float]]:
+    """Parse XFOIL .pol text and deduplicate rounded angle keys.
+
+    Parameters
+    ----------
+    text : str
+        Contents of XFOIL polar.pol.
+
+    Returns
+    -------
+    Dict[float, Tuple[float, float, float]]
+        Mapping rounded alpha to (alpha, CL, CD).
+
+    Edge Cases
+    ----------
+    Header and malformed lines are ignored; the first valid duplicate alpha
+    is retained to avoid later split-sweep inconsistencies. A record is valid
+    here when alpha, CL, and CD parse as finite floats; physical filtering is
+    performed separately in execute_polar.
+    """
+    records: Dict[float, Tuple[float, float, float]] = {}
+    # XFOIL writes a text table, so inspect each line independently and ignore
+    # headers, separators, and any row that cannot supply all three aerodynamic values.
+    for line in text.splitlines():
+        fields = line.strip().split()
+        if len(fields) < 3:
+            continue
+        try:
+            # Parsing only the first three columns avoids depending on trailing labels.
+            alpha = float(fields[0])
+            cl = float(fields[1])
+            cd = float(fields[2])
+        except (TypeError, ValueError):
+            continue
+        # Finite values are required because NaN or infinity would break sorting,
+        # peak selection, normalization, and JSON-compatible output.
+        if not all(math.isfinite(value) for value in (alpha, cl, cd)):
+            continue
+
+        # Two decimal rounding makes 0.0 from separate sweeps a stable key.
+        key = round(alpha, 2)
+        if key not in records:
+            records[key] = (alpha, cl, cd)
+    return records
+
+
+def execute_polar(
+    xfoil_path: Path,
+    temp_dir: Path,
+    reynolds: int,
+    timeout_seconds: float,
+) -> Tuple[Optional[Dict[float, Tuple[float, float, float]]], List[str], str]:
+    """Execute one XFOIL polar with a hard timeout and isolated local files.
+
+    Parameters
+    ----------
+    xfoil_path : Path
+        Absolute XFOIL executable path.
+    temp_dir : Path
+        Worker-specific TemporaryDirectory used as subprocess cwd.
+    reynolds : int
+        Reynolds number for this polar.
+    timeout_seconds : float
+        Per-polar subprocess timeout in seconds.
+
+    Returns
+    -------
+    Tuple[Optional[Dict[...]], List[str], str]
+        Valid polar mapping, flags, and a diagnostic log string.
+
+    Edge Cases
+    ----------
+    Timeout, non-zero exit, access violation/OSError, missing file, and empty
+    or malformed file return None for records and an explanatory flag. The
+    whole Reynolds polar is likewise rejected (None, UNPHYSICAL_POL_RE_*) if
+    any parsed row has non-positive CD, CD below 85% of laminar flat-plate
+    drag, or |CL/CD| above 150 (500 above Re=200,000); no individual rows are
+    dropped. A failed stale-file cleanup is flagged, but execution still
+    proceeds.
+    """
+    flags: List[str] = []
+    log_lines: List[str] = []
+    # PACC writes into this fixed filename in the task-local working directory,
+    # so every Reynolds result is kept separate from every other worker.
+    polar_path = temp_dir / POLAR_FILENAME
+
+    # Removing stale data is essential because PACC may otherwise leave a
+    # previous .pol file in place if XFOIL crashes before creating it.
+    try:
+        if polar_path.exists():
+            polar_path.unlink()
+    except OSError as exc:
+        flags.append("XFOIL_POLAR_CLEAN_ERROR")
+        log_lines.append("Re={} could not remove stale polar.pol: {}".format(reynolds, exc))
+
+    proc: Optional[subprocess.Popen[str]] = None
+    try:
+        # Popen plus communicate is used instead of subprocess.run so TimeoutExpired
+        # can explicitly kill the exact process as required.
+        proc = subprocess.Popen(
+            [str(xfoil_path)],
+            cwd=str(temp_dir),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            # Feeding the complete command protocol lets XFOIL run unattended,
+            # including both positive and negative angle sweeps for this Reynolds number.
+            stdout, stderr = proc.communicate(
+                build_xfoil_commands(reynolds),
+                timeout=timeout_seconds,
+            )
+        except subprocess.TimeoutExpired:
+            # Reap the killed child and drain its pipes before returning.
+            proc.kill()
+            proc.communicate()
+            flag = "TIMEOUT_RE_{}".format(reynolds)
+            flags.append(flag)
+            log_lines.append("Re={} hard timeout after {}s".format(reynolds, timeout_seconds))
+            return None, flags, "\n".join(log_lines)
+
+        # A failed process cannot produce a trustworthy polar for this task.
+        if proc.returncode != 0:
+            flags.append("CRASH_RE_{}".format(reynolds))
+            detail = (stderr or "")[-2000:].strip().replace("\n", " | ")
+            log_lines.append("Re={} exit code {} stderr={} stdout_tail={}".format(
+                reynolds, proc.returncode, detail, (stdout or "")[-500:].replace("\n", " | ")
+            ))
+            return None, flags, "\n".join(log_lines)
+
+        # A zero exit status alone does not guarantee XFOIL wrote a polar.
+        if not polar_path.is_file():
+            flags.append("MISSING_POL_RE_{}".format(reynolds))
+            log_lines.append("Re={} missing polar.pol".format(reynolds))
+            return None, flags, "\n".join(log_lines)
+
+        # Require a nonempty file; stale-file cleanup failures are flagged above.
+        raw = polar_path.read_text(encoding="utf-8", errors="replace")
+        if not raw.strip():
+            flags.append("EMPTY_POL_RE_{}".format(reynolds))
+            log_lines.append("Re={} empty polar.pol".format(reynolds))
+            return None, flags, "\n".join(log_lines)
+
+        records = parse_polar(raw)
+        if not records:
+            flags.append("MALFORMED_POL_RE_{}".format(reynolds))
+            log_lines.append("Re={} polar.pol contained no valid alpha/CL/CD rows".format(reynolds))
+            return None, flags, "\n".join(log_lines)
+
+        # Reject the entire Re polar if XFOIL drops onto an unphysical low-CD branch
+        # (below 85% of 2-sided Blasius laminar flat-plate drag: 2 * 1.328 / sqrt(Re))
+        # or exceeds a plausible CL/CD ceiling for low-Re flows.
+        blasius_cd = 2.656 / math.sqrt(reynolds)
+        cd_floor = 0.85 * blasius_cd
+        cl_cd_ceiling = 150.0 if reynolds <= 200_000 else 500.0
+
+        bad_rows = [
+            (alpha, cl, cd)
+            for alpha, cl, cd in records.values()
+            if cd <= 0.0 or cd < cd_floor or abs(cl / cd) > cl_cd_ceiling
+        ]
+        if bad_rows:
+            flags.append("UNPHYSICAL_POL_RE_{}".format(reynolds))
+            log_lines.append(
+                "Re={} rejected polar ({} unphysical rows; cd_floor={:.5f}, max_abs_cl_cd={:.1f})".format(
+                    reynolds, len(bad_rows), cd_floor, cl_cd_ceiling
+                )
+            )
+            return None, flags, "\n".join(log_lines)
+
+        return records, flags, "\n".join(log_lines)
+
+    except (OSError, subprocess.SubprocessError) as exc:
+        # Access violations and other Windows process/OSError failures are isolated here.
+        if proc is not None:
+            try:
+                proc.kill()
+            except OSError as kill_exc:
+                log_lines.append("Re={} could not kill XFOIL: {!r}".format(reynolds, kill_exc))
+        flags.append("CRASH_RE_{}".format(reynolds))
+        log_lines.append("Re={} XFOIL OS/subprocess error: {!r}".format(reynolds, exc))
+        return None, flags, "\n".join(log_lines)
+
+
+def lookup_cl_cd(records: Mapping[float, Tuple[float, float, float]], alpha: float) -> Optional[float]:
+    """Look up CL/CD using the alpha rounded to the polar's two-decimal key.
+
+    Parameters
+    ----------
+    records : Mapping[float, Tuple[float, float, float]]
+        Valid one-record-per-angle polar map.
+    alpha : float
+        Requested angle of attack.
+
+    Returns
+    -------
+    Optional[float]
+        CL/CD if the exact rounded key is found, otherwise None.
+
+    Edge Cases
+    ----------
+    A None result means the rounded key is absent or its CD is non-positive;
+    this function does not interpolate between angles.
+    """
+    key = round(alpha, 2)
+    record = records.get(key)
+    if record is None:
+        return None
+    cd = record[2]
+    if cd <= 0.0:
+        return None
+    return record[1] / cd
+
+
+def calculate_airfoil_metrics(
+    dat_filename: str,
+    polars: Mapping[int, Mapping[float, Tuple[float, float, float]]],
+    flags: Iterable[str],
+) -> Result:
+    """Calculate raw metrics, sensitivity flags, and summary fields.
+
+    Parameters
+    ----------
+    dat_filename : str
+        Name of the source ZIP member.
+    polars : Mapping[int, Mapping[float, Tuple[float, float, float]]]
+        Valid polar records keyed by Reynolds number.
+    flags : Iterable[str]
+        Warnings collected during XFOIL execution.
+
+    Returns
+    -------
+    Result
+        A JSON-checkpoint-compatible raw result dictionary.
+
+    Edge Cases
+    ----------
+    Missing or non-positive per-Re peaks count as zero in the 10k-70k sum and
+    receive MISSING_RE flags. Sensitivity uses the peak-CL/CD Re at exactly
+    alpha +/- 3 degrees: missing or out-of-range points cost 100%, and negative
+    CL/CD is floored at zero. A non-positive peak also costs 100% on both sides.
+    The result includes metric and execution flags but never raw polar tables.
+    """
+    # Copy flags to a set so checkpoint data has no duplicate warning entries.
+    result_flags = set(flags)
+    best_ratio = -math.inf
+    opt_re = 0
+    opt_alpha = 0.0
+    max_cl = -math.inf
+    max_cl_re = 0
+    max_cl_alpha = 0.0
+
+    # Find global peak efficiency and peak lift, which may occur at different Re.
+    # Ascending Re/alpha and strict comparisons retain the first equal peak.
+    converged_re_count = 0
+    for re in RE_VALUES:
+        records = polars.get(re)
+        if records:
+            converged_re_count += 1
+        for alpha_key in sorted(records or {}):
+            alpha, cl, cd = (records or {})[alpha_key]
+            if cd <= 0.0:
+                continue
+            ratio = cl / cd
+            if ratio > best_ratio:
+                best_ratio = ratio
+                opt_re = re
+                opt_alpha = alpha
+            if cl > max_cl:
+                max_cl = cl
+                max_cl_re = re
+                max_cl_alpha = alpha
+
+    # No usable records must not leak infinite sentinel values into checkpoints.
+    if not math.isfinite(best_ratio):
+        best_ratio = 0.0
+    if not math.isfinite(max_cl):
+        max_cl = 0.0
+
+    # A missing or non-positive Reynolds peak contributes zero to the sum.
+    # This 10k-70k component is intentionally one of the weighted Stage 2 features.
+    sum_ratio = 0.0
+    for re in SUM_RE_VALUES:
+        records = polars.get(re)
+        per_re_max = 0.0
+        if records:
+            re_values = [cl / cd for _, cl, cd in records.values() if cd > 0.0]
+            if re_values:
+                per_re_max = max(0.0, max(re_values))
+        if per_re_max <= 0.0:
+            result_flags.add("MISSING_RE_{}K".format(re // 1000))
+        sum_ratio += per_re_max
+
+    # Sensitivity is measured on the same polar that produced peak efficiency.
+    # The peak angle is shifted by exactly +/-3 degrees to test off-optimum robustness.
+    opt_records = polars.get(opt_re, {})
+    plus_target = opt_alpha + 3.0
+    minus_target = opt_alpha - 3.0
+
+    # The XFOIL command protocol only requests alpha between -8 and +12 degrees.
+    # Missing, out-of-range and non-positive sensitivity points cost at most 100%.
+    if best_ratio <= 0.0:
+        worst_drop = 100.0
+        drop_plus = 100.0
+        drop_minus = 100.0
+        result_flags.add("NON_POSITIVE_MAX_CL_CD")
+    else:
+        if plus_target > 12.0 or plus_target < -8.0:
+            drop_plus = 100.0
+            result_flags.add("OOB_SENS_PLUS3")
+        else:
+            plus_value = lookup_cl_cd(opt_records, plus_target)
+            if plus_value is None:
+                drop_plus = 100.0
+                result_flags.add("MISSING_SENS_PLUS3")
+            else:
+                plus_value = max(0.0, plus_value)
+                drop_plus = ((best_ratio - plus_value) / best_ratio) * 100.0
+
+        if minus_target > 12.0 or minus_target < -8.0:
+            drop_minus = 100.0
+            result_flags.add("OOB_SENS_MINUS3")
+        else:
+            minus_value = lookup_cl_cd(opt_records, minus_target)
+            if minus_value is None:
+                drop_minus = 100.0
+                result_flags.add("MISSING_SENS_MINUS3")
+            else:
+                minus_value = max(0.0, minus_value)
+                drop_minus = ((best_ratio - minus_value) / best_ratio) * 100.0
+
+        worst_drop = max(drop_plus, drop_minus)
+
+    if converged_re_count == 0:
+        result_flags.add("NO_CONVERGED_DATA")
+
+    return {
+        "dat_filename": dat_filename,
+        "airfoil_name": Path(dat_filename).stem,
+        "max_cl_cd": best_ratio,
+        "opt_re": opt_re,
+        "opt_alpha": opt_alpha,
+        "sum_cl_cd_10k_70k": sum_ratio,
+        "worst_drop_pm3deg_pct": worst_drop,
+        "drop_plus3_pct": drop_plus,
+        "drop_minus3_pct": drop_minus,
+        "max_cl": max_cl,
+        "max_cl_re": max_cl_re,
+        "max_cl_alpha": max_cl_alpha,
+        "converged_re_count": converged_re_count,
+        "flags": sorted(result_flags),
+    }
+
+
+def run_single_re_task(
+    dat_filename: str,
+    dat_bytes: bytes,
+    xfoil_path: Path,
+    reynolds: int,
+    timeout_seconds: float,
+) -> TaskResult:
+    """Run one Reynolds polar in its own temporary directory.
+
+    Parameters
+    ----------
+    dat_filename : str
+        Original ZIP member name.
+    dat_bytes : bytes
+        Unmodified Selig file contents.
+    xfoil_path : Path
+        Absolute executable path.
+    reynolds : int
+        Reynolds number for this isolated task.
+    timeout_seconds : float
+        Hard timeout for the XFOIL subprocess.
+
+    Returns
+    -------
+    TaskResult
+        Member name, Reynolds number, filtered records, flags and diagnostic.
+
+    Edge Cases
+    ----------
+    Setup failures are returned as WORKER_EXCEPTION diagnostics; malformed data
+    is passed through to XFOIL.
+    """
+    try:
+        # Isolate all files per task so different Reynolds numbers can overlap.
+        with tempfile.TemporaryDirectory(prefix="rank_aerofoil_") as tmp:
+            temp_dir = Path(tmp)
+            (temp_dir / "foil.dat").write_bytes(dat_bytes)
+            records, flags, diagnostic = execute_polar(xfoil_path, temp_dir, reynolds, timeout_seconds)
+            return dat_filename, reynolds, records, flags, diagnostic
+    except Exception as exc:
+        return dat_filename, reynolds, None, ["WORKER_EXCEPTION"], (
+            "Re={} WORKER_EXCEPTION: {!r}".format(reynolds, exc)
+        )
+
+
+def iter_re_results(
+    members: Members,
+    reynolds_values: Sequence[int],
+    xfoil_path: Path,
+    timeout_seconds: float,
+    workers: int,
+) -> Iterator[TaskResult]:
+    """Yield completed isolated tasks while bounding the thread-pool queue.
+
+    Parameters
+    ----------
+    members : Members
+        Airfoil names and bytes to screen.
+    reynolds_values : Sequence[int]
+        Reynolds numbers to run for each airfoil.
+    xfoil_path : Path
+        Absolute XFOIL executable path.
+    timeout_seconds : float
+        Per-task timeout.
+    workers : int
+        Maximum concurrent subprocesses.
+
+    Returns
+    -------
+    Iterator[TaskResult]
+        Results in task completion order.
+
+    Edge Cases
+    ----------
+    Future failures are converted to explicit per-task worker diagnostics.
+    Tasks are generated in member/Re order, but results are yielded as they
+    finish. At most twice the worker count is queued at once.
+    """
+    # Keep one immutable byte string per member while expanding its Re tasks.
+    # The nested generator order is ZIP member first, Reynolds number second,
+    # while future completion determines the order in which results are yielded.
+    tasks = iter(
+        (name, data, reynolds)
+        for name, data in members
+        for reynolds in reynolds_values
+    )
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+        futures: Dict[concurrent.futures.Future[TaskResult], Tuple[str, int]] = {}
+        exhausted = False
+        while futures or not exhausted:
+            # Keep enough queued tasks to use all workers without queuing the ZIP.
+            while not exhausted and len(futures) < workers * 2:
+                try:
+                    name, data, reynolds = next(tasks)
+                except StopIteration:
+                    exhausted = True
+                    break
+                future = executor.submit(run_single_re_task, name, data, xfoil_path, reynolds, timeout_seconds)
+                futures[future] = (name, reynolds)
+            if not futures:
+                break
+            done, _ = concurrent.futures.wait(futures, return_when=concurrent.futures.FIRST_COMPLETED)
+            for future in done:
+                # The saved name/Re pair identifies even a failed future.
+                name, reynolds = futures.pop(future)
+                try:
+                    result = future.result()
+                except Exception as exc:
+                    result = (name, reynolds, None, ["WORKER_EXCEPTION"],
+                              "Re={} WORKER_FUTURE_EXCEPTION: {!r}".format(reynolds, exc))
+                yield result
+
+
+def iter_airfoil_sweeps(
+    members: Members,
+    xfoil_path: Path,
+    timeout_seconds: float,
+    workers: int,
+) -> Iterator[Tuple[str, Polars, List[str], List[str]]]:
+    """Aggregate task results and yield each airfoil after all Reynolds runs.
+
+    Parameters
+    ----------
+    members : Members
+        Airfoil names and bytes for full sweeps.
+    xfoil_path : Path
+        Absolute XFOIL executable path.
+    timeout_seconds : float
+        Per-task timeout.
+    workers : int
+        Maximum concurrent subprocesses.
+
+    Returns
+    -------
+    Iterator[Tuple[str, Polars, List[str], List[str]]]
+        Member name, collected polars, flags and diagnostic lines.
+
+    Edge Cases
+    ----------
+    Failed tasks still count as completed and retain their flags and diagnostics.
+    An airfoil is yielded only after every requested Re task has returned;
+    its in-memory polar tables are discarded from the accumulator at that point.
+    """
+    pending: Dict[str, int] = {}
+    polars_by_name: Dict[str, Polars] = {}
+    flags_by_name: Dict[str, List[str]] = {}
+    logs_by_name: Dict[str, List[str]] = {}
+    for name, reynolds, records, flags, diagnostic in iter_re_results(
+        members, RE_VALUES, xfoil_path, timeout_seconds, workers
+    ):
+        # Create state when the first Re completes, not when work is submitted.
+        if name not in pending:
+            pending[name] = len(RE_VALUES)
+            polars_by_name[name] = {}
+            flags_by_name[name] = []
+            logs_by_name[name] = []
+        if records is not None:
+            polars_by_name[name][reynolds] = records
+        flags_by_name[name].extend(flags)
+        if diagnostic:
+            logs_by_name[name].append("{} {}".format(name, diagnostic))
+        # A failed Re must still decrement the completion count.
+        pending[name] -= 1
+        if pending[name] == 0:
+            del pending[name]
+            yield name, polars_by_name.pop(name), flags_by_name.pop(name), logs_by_name.pop(name)
+
+
+def read_checkpoint(checkpoint_path: Path) -> Dict[str, Result]:
+    """Load valid completed result objects from a JSON Lines checkpoint.
+
+    Parameters
+    ----------
+    checkpoint_path : Path
+        checkpoint_results.jsonl location.
+
+    Returns
+    -------
+    Dict[str, Result]
+        Mapping of dat_filename to raw or final result.
+
+    Edge Cases
+    ----------
+    Malformed JSON lines are logged and skipped. Older results with an extra
+    max_tc_pct field remain valid and can still be ranked and exported.
+    Later entries replace earlier entries with the same dat_filename. A valid
+    JSON value that is not an object raises rather than being skipped; objects
+    without a string dat_filename are ignored.
+    """
+    completed: Dict[str, Result] = {}
+    if not checkpoint_path.is_file():
+        return completed
+    # JSON Lines allows successful profiles to be flushed one at a time and
+    # permits a rerun to resume after only a prefix of the work completed.
+    with checkpoint_path.open("r", encoding="utf-8") as handle:
+        for line_no, line in enumerate(handle, 1):
+            if not line.strip():
+                continue
+            try:
+                item = json.loads(line)
+                dat_filename = item.get("dat_filename")
+                # The last complete entry for a member is the resume candidate.
+                if isinstance(dat_filename, str):
+                    completed[dat_filename] = item
+            except json.JSONDecodeError as exc:
+                report_issue(checkpoint_path.parent, "WARN: invalid checkpoint {} line {}: {}".format(
+                    checkpoint_path, line_no, exc))
+                continue
+    return completed
+
+
+def is_eligible_for_ranking(item: Mapping[str, object]) -> bool:
+    """Require converged data, positive peak CL/CD, and complete 10k-70k coverage."""
+    # Eligibility is deliberately independent of the 80k-110k sweep values:
+    # partial high-Re convergence is allowed, but low-Re coverage is mandatory.
+    if int(item.get("converged_re_count", 0)) <= 0:
+        return False
+    if float(item.get("max_cl_cd", 0.0)) <= 0.0:
+        return False
+    flags = item.get("flags", [])
+    if isinstance(flags, (list, tuple, set)):
+        if any(str(flag).startswith("MISSING_RE_") for flag in flags):
+            return False
+    return True
+
+
+def normalize_and_rank(results: Iterable[Result]) -> List[Result]:
+    """Normalize eligible metrics and sort the complete result set.
+
+    Parameters
+    ----------
+    results : Iterable[Result]
+        Raw metrics loaded from checkpoint plus newly computed results.
+
+    Returns
+    -------
+    List[Result]
+        Ranked results sorted by eligibility and then descending composite score.
+
+    Edge Cases
+    ----------
+    Constant ranges and no-convergence entries use normalized 0.0 so no division
+    by zero or accidental infinite score can occur. The dictionaries supplied
+    by the caller are updated in place. Ineligible profiles receive score zero
+    and one reason flag: NO_CONVERGED_DATA, INELIGIBLE_MISSING_10K_70K, or
+    NON_POSITIVE_MAX_CL_CD. Partial convergence at 80k-110k remains eligible.
+    Stable sorting preserves input order for equal eligibility and score.
+    """
+    items = list(results)
+
+    eligible = [item for item in items if is_eligible_for_ranking(item)]
+
+    metric_keys = (
+        "max_cl_cd",
+        "sum_cl_cd_10k_70k",
+        "worst_drop_pm3deg_pct",
+        "max_cl",
+    )
+    minima = {key: 0.0 for key in metric_keys}
+    maxima = {key: 0.0 for key in metric_keys}
+
+    # Only eligible foils establish the normalization bounds for every metric.
+    for key in metric_keys:
+        values = [float(item[key]) for item in eligible]
+        minima[key] = min(values) if values else 0.0
+        maxima[key] = max(values) if values else 0.0
+
+    for item in items:
+        eligible_item = is_eligible_for_ranking(item)
+        if not eligible_item:
+            # Ineligible results always sort below every eligible result.
+            item["norm_max_cl_cd"] = 0.0
+            item["norm_sum_cl_cd_10k_70k"] = 0.0
+            item["norm_sensitivity"] = 0.0
+            item["norm_max_cl"] = 0.0
+            item["total_score"] = 0.0
+            flags = set(item.get("flags", []))
+            if int(item.get("converged_re_count", 0)) <= 0:
+                flags.add("NO_CONVERGED_DATA")
+            elif any(str(flag).startswith("MISSING_RE_") for flag in flags):
+                flags.add("INELIGIBLE_MISSING_10K_70K")
+            else:
+                flags.add("NON_POSITIVE_MAX_CL_CD")
+            item["flags"] = sorted(flags)
+            continue
+
+        # Higher lift and efficiency are better; sensitivity is inverted below.
+        normalized: Dict[str, float] = {}
+        for key in ("max_cl_cd", "sum_cl_cd_10k_70k", "max_cl"):
+            span = maxima[key] - minima[key]
+            normalized[key] = 0.0 if span <= 1e-15 else (float(item[key]) - minima[key]) / span
+
+        # Reverse this metric so the smallest worst-case drop scores highest.
+        sensitivity_span = maxima["worst_drop_pm3deg_pct"] - minima["worst_drop_pm3deg_pct"]
+        if sensitivity_span <= 1e-15:
+            normalized["worst_drop_pm3deg_pct"] = 0.0
+        else:
+            normalized["worst_drop_pm3deg_pct"] = (
+                maxima["worst_drop_pm3deg_pct"] - float(item["worst_drop_pm3deg_pct"])
+            ) / sensitivity_span
+
+        item["norm_max_cl_cd"] = normalized["max_cl_cd"]
+        item["norm_sum_cl_cd_10k_70k"] = normalized["sum_cl_cd_10k_70k"]
+        item["norm_sensitivity"] = normalized["worst_drop_pm3deg_pct"]
+        item["norm_max_cl"] = normalized["max_cl"]
+        # Combine the normalized components using the configured 60/20/10/10 weights.
+        item["total_score"] = (
+            0.60 * normalized["max_cl_cd"]
+            + 0.20 * normalized["sum_cl_cd_10k_70k"]
+            + 0.10 * normalized["worst_drop_pm3deg_pct"]
+            + 0.10 * normalized["max_cl"]
+        )
+
+    # Eligibility precedes score so a zero-score success ranks above a failure.
+    items.sort(
+        key=lambda item: (
+            is_eligible_for_ranking(item),
+            float(item.get("total_score", 0.0)),
+        ),
+        reverse=True,
+    )
+    for rank, item in enumerate(items, 1):
+        item["rank"] = rank
+    return items
+
+
+def zip_member_is_airfoil(filename: str) -> bool:
+    """Determine whether a ZIP entry is an eligible .dat airfoil.
+
+    Parameters
+    ----------
+    filename : str
+        ZIP member pathname.
+
+    Returns
+    -------
+    bool
+        True for a nested non-hidden, non-__MACOSX .dat file.
+
+    Edge Cases
+    ----------
+    Hidden .dat-like names are excluded by pathname components. The caller
+    separately excludes directory entries.
+    """
+    normalized = filename.replace("\\", "/")
+    components = [component for component in normalized.split("/") if component]
+    if not components:
+        return False
+    if "__MACOSX" in components:
+        return False
+    if any(component.startswith(".") for component in components):
+        return False
+    if not components[-1].lower().endswith(".dat"):
+        return False
+    return True
+
+
+def write_ranking_csv(csv_path: Path, ranked: Sequence[Result]) -> None:
+    """Write the final ranking deliverable in the requested column order.
+
+    Parameters
+    ----------
+    csv_path : Path
+        Destination CSV path.
+    ranked : Sequence[Result]
+        Ranked final result objects.
+
+    Returns
+    -------
+    None
+
+    Edge Cases
+    ----------
+    Missing floating-point metric fields default to 0.0, and flags are written
+    as semicolon-separated text. Extra fields from older checkpoints are ignored.
+    """
+    columns = [
+        "rank", "airfoil_name", "dat_filename", "total_score",
+        "max_cl_cd", "opt_re", "opt_alpha", "sum_cl_cd_10k_70k",
+        "worst_drop_pm3deg_pct", "drop_plus3_pct", "drop_minus3_pct",
+        "max_cl", "max_cl_re", "max_cl_alpha", "norm_max_cl_cd",
+        "norm_sum_cl_cd_10k_70k", "norm_sensitivity", "norm_max_cl",
+        "converged_re_count", "flags",
+    ]
+    with csv_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
+        writer.writeheader()
+        # Copy each item so CSV-specific flag formatting does not alter results.
+        for item in ranked:
+            row = dict(item)
+            row["flags"] = ";".join(sorted(set(str(flag) for flag in item.get("flags", []))))
+            for key in ("total_score", "max_cl_cd", "opt_alpha",
+                        "sum_cl_cd_10k_70k", "worst_drop_pm3deg_pct",
+                        "drop_plus3_pct", "drop_minus3_pct", "max_cl",
+                        "max_cl_alpha", "norm_max_cl_cd", "norm_sum_cl_cd_10k_70k",
+                        "norm_sensitivity", "norm_max_cl"):
+                if key not in row:
+                    row[key] = 0.0
+            writer.writerow(row)
+
+
+def append_log_message(output_dir: Path, message: str) -> None:
+    """Append a diagnostic to the error log without printing it.
+
+    Parameters
+    ----------
+    output_dir : Path
+        Directory containing the error log.
+    message : str
+        Diagnostic to append.
+
+    Returns
+    -------
+    None
+        The message is written and the log handle is closed.
+
+    Edge Cases
+    ----------
+    Log write errors propagate to the caller.
+    """
+    with (output_dir / ERROR_LOG_NAME).open("a", encoding="utf-8") as handle:
+        handle.write(message + "\n")
+
+
+def report_issue(output_dir: Path, message: str) -> None:
+    """Report a diagnostic to stderr and the shared error log.
+
+    Parameters
+    ----------
+    output_dir : Path
+        Directory containing the error log.
+    message : str
+        Diagnostic to print and append.
+
+    Returns
+    -------
+    None
+        The message is flushed to stderr and appended to the log.
+
+    Edge Cases
+    ----------
+    Log write errors propagate to the caller.
+    """
+    print(message, file=sys.stderr, flush=True)
+    append_log_message(output_dir, message)
+
+
+def export_top_polars(
+    ranked: Sequence[Result],
+    zip_path: Path,
+    xfoil_path: Path,
+    output_dir: Path,
+    timeout_seconds: float,
+    workers: int,
+) -> bool:
+    """Rerun and export filtered polars for up to ten eligible ranked airfoils.
+
+    Parameters
+    ----------
+    ranked : Sequence[Result]
+        Results in ranking order, including results loaded from checkpoints.
+    zip_path : Path
+        Source archive containing the original dat_filename members.
+    xfoil_path : Path
+        Executable used by the original ranking sweep.
+    output_dir : Path
+        Parent of the top10_polars directory.
+    timeout_seconds : float
+        Per-Reynolds XFOIL timeout for the rerun.
+    workers : int
+        Maximum number of concurrent Reynolds tasks.
+
+    Returns
+    -------
+    bool
+        False if a selected airfoil cannot be exported or its rerun changes metrics.
+
+    Edge Cases
+    ----------
+    Old CSVs are removed even if no airfoils qualify. Missing Reynolds data is
+    reported to stderr and the error log, and checkpoint metrics are compared
+    with the rerun. Missing Re data alone does not force failure if the remaining
+    data and recalculated scoring metrics match; a changed converged_re_count
+    is only a warning. No usable data, worker exceptions, a missing member, or
+    a scoring metric mismatch make the return value False.
+    """
+    # Remove stale CSV outputs without deleting unrelated files in this folder.
+    polar_dir = output_dir / "top10_polars"
+    polar_dir.mkdir(parents=True, exist_ok=True)
+    for path in polar_dir.iterdir():
+        if path.is_file() and path.suffix.lower() == ".csv":
+            path.unlink()
+
+    # Rankings already encode the tie-breaker; take eligible entries in order.
+    selected = [item for item in ranked if is_eligible_for_ranking(item)][:10]
+    if not selected:
+        return True
+
+    complete = True
+    # Read by the full ZIP member name, including directories, for resumed runs.
+    work_members: List[Tuple[str, bytes]] = []
+    items_by_name: Dict[str, Result] = {}
+    with zipfile.ZipFile(zip_path, "r") as archive:
+        for item in selected:
+            dat_filename = str(item["dat_filename"])
+            try:
+                data = archive.read(dat_filename)
+            except (KeyError, OSError, zipfile.BadZipFile) as exc:
+                report_issue(output_dir, "ERROR: cannot export {}: {}".format(dat_filename, exc))
+                complete = False
+                continue
+            work_members.append((dat_filename, data))
+            items_by_name[dat_filename] = item
+
+    if not work_members:
+        return complete
+
+    # Export uses the same isolated, task-level sweep as Stage 2.
+    # Re-running is intentional: checkpoints store raw summary metrics only,
+    # not full angle-by-angle polar tables, so the export cannot be reconstructed.
+    for name, polars, flags, diagnostics in iter_airfoil_sweeps(work_members, xfoil_path, timeout_seconds, workers):
+        item = items_by_name[name]
+        # Empty and absent per-Re mappings both count as missing export data.
+        missing = [reynolds for reynolds in RE_VALUES if not polars.get(reynolds)]
+        if flags or missing:
+            report_issue(output_dir, "WARN: polar export {} flags={} missing_Re={}".format(
+                item["dat_filename"], ", ".join(flags) or "none", missing))
+            for diagnostic in diagnostics:
+                report_issue(output_dir, "  " + diagnostic)
+        if not any(polars.values()) or "WORKER_EXCEPTION" in flags:
+            complete = False
+
+        # A rerun cannot guarantee identical data; report changed ranking metrics.
+        rerun = calculate_airfoil_metrics(str(item["dat_filename"]), polars, flags)
+        metric_keys = (
+            "max_cl_cd", "opt_re", "opt_alpha", "sum_cl_cd_10k_70k",
+            "worst_drop_pm3deg_pct", "drop_plus3_pct", "drop_minus3_pct",
+            "max_cl", "max_cl_re", "max_cl_alpha",
+        )
+        # Compare only metrics present in the stored result, with tight tolerance.
+        changed = [
+            key for key in metric_keys
+            if key in item and not math.isclose(
+                float(item[key]), float(rerun[key]), rel_tol=1e-9, abs_tol=1e-9
+            )
+        ]
+        if changed:
+            report_issue(output_dir, "WARN: polar rerun differs from ranking for {}: {}".format(
+                item["dat_filename"], ", ".join(changed)))
+            complete = False
+        elif int(item.get("converged_re_count", 0)) != int(rerun["converged_re_count"]):
+            report_issue(
+                output_dir,
+                "WARN: polar rerun converged_re_count differed for {} ({} -> {}), scoring metrics unchanged".format(
+                    item["dat_filename"], item.get("converged_re_count"), rerun["converged_re_count"]
+                ),
+            )
+
+        # A rank prefix disambiguates names that sanitize to the same value.
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(item["airfoil_name"]))
+        safe_name = safe_name.strip(" .")[:100] or "airfoil"
+        csv_path = polar_dir / "rank_{:02d}_{}_polars.csv".format(int(item["rank"]), safe_name)
+        # Sort by Re and actual alpha, and calculate the same CL/CD used in scoring.
+        with csv_path.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(("reynolds", "alpha", "cl", "cd", "cl_cd"))
+            for reynolds in sorted(polars):
+                for alpha, cl, cd in sorted(polars[reynolds].values(), key=lambda row: row[0]):
+                    writer.writerow((reynolds, alpha, cl, cd, cl / cd))
+        print("Wrote polar CSV: {}".format(csv_path), flush=True)
+    return complete
+
+
+def append_checkpoint(checkpoint_handle: TextIO, result: Result) -> None:
+    """Append one completed result and flush it before processing continues.
+
+    Parameters
+    ----------
+    checkpoint_handle : object
+        Open text file handle supporting write and flush.
+    result : Result
+        Completed raw result object.
+
+    Returns
+    -------
+    None
+
+    Edge Cases
+    ----------
+    A malformed partial JSON line is reported and skipped when resuming.
+    """
+    checkpoint_handle.write(json.dumps(result, sort_keys=True) + "\n")
+    checkpoint_handle.flush()
+
+
+def append_error_log(log_handle: TextIO, dat_filename: str, lines: Sequence[str]) -> None:
+    """Append worker diagnostics immediately to run_errors.log.
+
+    Parameters
+    ----------
+    log_handle : object
+        Open text file handle.
+    dat_filename : str
+        Airfoil whose worker emitted diagnostics; lines already contain its name.
+    lines : Sequence[str]
+        Diagnostic strings.
+
+    Returns
+    -------
+    None
+
+    Edge Cases
+    ----------
+    Empty diagnostics produce no extra log entry. The dat_filename argument is
+    not prepended here because callers format the individual lines themselves.
+    """
+    for line in lines:
+        if line:
+            log_handle.write("{}\n".format(line))
+    log_handle.flush()
+
+
+class LoggingArgumentParser(argparse.ArgumentParser):
+    """Log invalid CLI arguments before argparse reports them and exits."""
+
+    def error(self, message: str) -> None:
+        """Append the argument error and preserve argparse's stderr behavior."""
+        try:
+            append_log_message(SCRIPT_DIR, "{}: error: {}".format(self.prog, message))
+        except OSError as exc:
+            print("ERROR: could not write argument error to log: {!r}".format(exc),
+                  file=sys.stderr, flush=True)
+        super().error(message)
+
+
+def parse_args() -> argparse.Namespace:
+    """Parse command-line execution controls.
+
+    Parameters
+    ----------
+    None
+        Arguments are read from the process command line.
+
+    Returns
+    -------
+    argparse.Namespace
+        Stage, shortlist, screening, worker and resume settings.
+
+    Edge Cases
+    ----------
+    Negative --limit values are normalized to zero and negative/zero workers
+    are rejected with argparse errors. Timeout must be finite and positive,
+    Stage 1 Re must be positive, and keep percentage must be finite in (0, 100].
+    Invalid arguments are logged before argparse exits.
+    """
+    # ArgumentParser is subclassed so a bad CLI value is recorded in the same
+    # shared run-errors log used for missing inputs and XFOIL failures.
+    parser = LoggingArgumentParser(description="Parallel XFOIL airfoil screening and ranking")
+    parser.add_argument("--limit", type=int, default=None, help="Evaluate only the first N airfoils")
+    parser.add_argument("--workers", type=int, default=os.cpu_count() or 4, help="Parallel Reynolds task count")
+    parser.add_argument("--timeout", type=float, default=60.0, help="Per-Re XFOIL timeout in seconds")
+    parser.add_argument("--stage", choices=("1", "2", "both"), default="both", help="Screening stages to run")
+    parser.add_argument("--stage1-re", type=int, default=60_000, help="Stage 1 Reynolds number (default: 60000)")
+    parser.add_argument("--keep-pct", type=float, default=25.0, help="Percentage of passing Stage 1 profiles retained")
+    parser.add_argument("--shortlist", type=Path, default=None, help="Stage 2 shortlist path")
+    parser.add_argument("--no-resume", action="store_true", help="Ignore existing checkpoint and start fresh")
+    args = parser.parse_args()
+
+    if args.limit is not None:
+        args.limit = max(0, args.limit)
+    if args.workers < 1:
+        parser.error("--workers must be at least 1")
+    if not math.isfinite(args.timeout) or args.timeout <= 0.0:
+        parser.error("--timeout must be greater than 0")
+    if args.stage1_re <= 0:
+        parser.error("--stage1-re must be greater than 0")
+    if not math.isfinite(args.keep_pct) or not 0.0 < args.keep_pct <= 100.0:
+        parser.error("--keep-pct must be greater than 0 and at most 100")
+    return args
+
+
+def count_timeout_errors(result: Mapping[str, object]) -> int:
+    """Count timeout flags represented in one result object.
+
+    Parameters
+    ----------
+    result : Mapping[str, object]
+        Completed result containing a flags collection.
+
+    Returns
+    -------
+    int
+        Number of TIMEOUT_RE_* warning entries.
+
+    Edge Cases
+    ----------
+    A missing or non-collection flags field has no countable timeouts. The
+    result is a flag count, not the number of affected airfoils.
+    """
+    flags = result.get("flags", [])
+    if not isinstance(flags, (list, tuple, set)):
+        return 0
+    return sum(1 for flag in flags if str(flag).startswith("TIMEOUT_RE_"))
+
+
+def has_airfoil_error(result: Mapping[str, object]) -> bool:
+    """Identify an airfoil with at least one execution or input error.
+
+    Parameters
+    ----------
+    result : Mapping[str, object]
+        Result containing execution flags.
+
+    Returns
+    -------
+    bool
+        True when any flag denotes an execution failure.
+
+    Edge Cases
+    ----------
+    A missing or non-collection flags field is not counted as an error. A
+    whole polar rejected as unphysical (UNPHYSICAL_POL_RE_*) is an error.
+    Metric-only flags such as MISSING_RE_* are not execution errors here.
+    """
+    flags = result.get("flags", [])
+    if not isinstance(flags, (list, tuple, set)):
+        return False
+    return any(
+        str(flag).startswith((
+            "CRASH_RE_", "TIMEOUT_RE_", "MISSING_POL_RE_", "MALFORMED_POL_RE_",
+            "EMPTY_POL_RE_", "UNPHYSICAL_POL_RE_", "XFOIL_POLAR_CLEAN_ERROR",
+        ))
+        or str(flag) == "WORKER_EXCEPTION"
+        for flag in flags
+    )
+
+
+def run_stage1_prefilter(
+    members: Members,
+    xfoil_path: Path,
+    args: argparse.Namespace,
+    output_dir: Path,
+) -> None:
+    """Screen each airfoil once and write the ranked prefilter and shortlist.
+
+    Parameters
+    ----------
+    members : Members
+        Limited ZIP members to screen.
+    xfoil_path : Path
+        XFOIL executable path.
+    args : argparse.Namespace
+        Reynolds number, keep percentage, timeout, workers and resume options.
+    output_dir : Path
+        Directory for checkpoints, ranking, shortlist and error log.
+
+    Returns
+    -------
+    None
+        Completed results are flushed incrementally to the Stage 1 checkpoint.
+
+    Edge Cases
+    ----------
+    A changed Stage 1 Reynolds number invalidates prior entries. Passing
+    profiles have converged with positive peak CL/CD; the selected count is
+    ceil(passing count * keep percentage / 100). A polar with data but no
+    positive CL/CD has converged=True but does not pass. Legacy checkpoint
+    metric names are converted in memory. An empty or entirely failed
+    selection produces an empty shortlist.
+    """
+    # Checkpoints are append-only unless a fresh run was explicitly requested.
+    checkpoint_path = output_dir / STAGE1_CHECKPOINT_NAME
+    previous = {} if args.no_resume else read_checkpoint(checkpoint_path)
+    # Ignore stale airfoils and results produced at a different screening Re.
+    results: Dict[str, Result] = {
+        name: previous[name] for name, _ in members
+        if name in previous and previous[name].get("stage1_re") == args.stage1_re
+    }
+    # Accept legacy checkpoint keys without rewriting the append-only file.
+    for result in results.values():
+        for key in ("max_cl_cd", "opt_alpha", "converged"):
+            legacy_key = key + "_50k"
+            if key not in result and legacy_key in result:
+                result[key] = result[legacy_key]
+    # Resumed results count toward progress, but not towards this run's rate.
+    initial_count = len(results)
+    pending = [(name, data) for name, data in members if name not in results]
+    timeouts = sum(count_timeout_errors(result) for result in results.values())
+    errors = sum(has_airfoil_error(result) for result in results.values())
+    start = time.monotonic()
+
+    mode = "w" if args.no_resume else "a"
+    with checkpoint_path.open(mode, encoding="utf-8") as checkpoint, \
+            (output_dir / ERROR_LOG_NAME).open("a", encoding="utf-8") as log:
+        for name, reynolds, records, flags, diagnostic in iter_re_results(
+            pending, (args.stage1_re,), xfoil_path, args.timeout, args.workers
+        ):
+            # Retain only a positive efficiency peak; failed sweeps score zero.
+            best_ratio = 0.0
+            opt_alpha = 0.0
+            for key in sorted(records or {}):
+                alpha, cl, cd = (records or {})[key]
+                if cd > 0.0 and cl / cd > best_ratio:
+                    best_ratio = cl / cd
+                    opt_alpha = alpha
+            # Convergence means an accepted polar; passing also needs CL/CD > 0.
+            result: Result = {
+                "dat_filename": name,
+                "airfoil_name": Path(name).stem,
+                "stage1_re": reynolds,
+                "max_cl_cd": best_ratio,
+                "opt_alpha": opt_alpha,
+                "converged": bool(records),
+                "flags": sorted(set(flags)),
+            }
+            # Flush each result and its diagnostics before advancing progress.
+            append_checkpoint(checkpoint, result)
+            log_lines = ["{} {}".format(name, diagnostic)] if diagnostic else []
+            if flags:
+                log_lines.append("{} EXECUTION_FLAGS: {}".format(name, ";".join(sorted(set(flags)))))
+            if log_lines:
+                append_error_log(log, name, log_lines)
+            results[name] = result
+            timeouts += count_timeout_errors(result)
+            errors += has_airfoil_error(result)
+            elapsed = time.monotonic() - start
+            # Estimate remaining time from newly completed work, not resumed work.
+            newly_completed = len(results) - initial_count
+            rate = newly_completed / elapsed if elapsed > 0.0 else 0.0
+            eta = (len(members) - len(results)) / rate if rate > 0.0 else 0.0
+            print("[Stage 1] {} | {}/{} completed | Re={} | max_cl_cd={:.4f} | "
+                  "elapsed {:.1f}s | ETA {:.1f}s | timeouts={} | errors={}".format(
+                      name, len(results), len(members), reynolds, best_ratio, elapsed, eta, timeouts, errors
+                  ), flush=True)
+
+    # Preserve ZIP order on ties, independent of thread completion order.
+    ranked = [results[name] for name, _ in members if name in results]
+    ranked.sort(key=lambda item: (bool(item["converged"]), float(item["max_cl_cd"])), reverse=True)
+    columns = ("stage1_rank", "airfoil_name", "dat_filename", "stage1_re", "max_cl_cd",
+               "opt_alpha", "converged", "flags")
+    with (output_dir / STAGE1_RANKING_NAME).open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
+        writer.writeheader()
+        for index, result in enumerate(ranked, 1):
+            row = dict(result)
+            row["stage1_rank"] = index
+            row["flags"] = ";".join(str(flag) for flag in result["flags"])
+            writer.writerow(row)
+
+    # Calculate the percentage from passing profiles, not all screened profiles.
+    passing = [
+        item for item in ranked
+        if bool(item["converged"]) and float(item["max_cl_cd"]) > 0.0
+    ]
+    # Rounding up retains one profile for any nonempty passing set and keep > 0.
+    keep_count = math.ceil(len(passing) * args.keep_pct / 100.0)
+    selected = passing[:keep_count]
+    shortlist_path = output_dir / STAGE1_SHORTLIST_NAME
+    with shortlist_path.open("w", encoding="utf-8", newline="\n") as handle:
+        for item in selected:
+            handle.write(str(item["dat_filename"]) + "\n")
+    cutoff = "{:.4f}".format(float(selected[-1]["max_cl_cd"])) if selected else "none"
+    print("[Stage 1] Shortlisted {} airfoils | Re={} | cutoff max_cl_cd={} | {}".format(
+        len(selected), args.stage1_re, cutoff, shortlist_path), flush=True)
+
+
+def run_stage2_ranking(
+    members: Members,
+    shortlist_path: Path,
+    zip_path: Path,
+    xfoil_path: Path,
+    args: argparse.Namespace,
+    output_dir: Path,
+) -> bool:
+    """Rank shortlisted airfoils and rerun the top ten for polar export.
+
+    Parameters
+    ----------
+    members : Members
+        Eligible ZIP members and their contents.
+    shortlist_path : Path
+        Newline-delimited ZIP member names.
+    zip_path : Path
+        Archive used to retrieve the top-ten geometry for export.
+    xfoil_path : Path
+        XFOIL executable path.
+    args : argparse.Namespace
+        Timeout, worker count and resume settings.
+    output_dir : Path
+        Directory for ranking, checkpoint, log and polar exports.
+
+    Returns
+    -------
+    bool
+        False if the polar export failed or disagreed with its ranking.
+
+    Edge Cases
+    ----------
+    A missing shortlist raises FileNotFoundError. Unavailable names are reported
+    and excluded; checkpoint entries outside the current shortlist are ignored.
+    Reusing a checkpoint does not verify its input data or XFOIL settings.
+    An empty shortlist writes an empty ranking and clears stale polar CSVs.
+    """
+    if not shortlist_path.is_file():
+        raise FileNotFoundError("Stage 2 shortlist not found: {}".format(shortlist_path))
+    # Set membership ignores blank lines and duplicate shortlist names.
+    shortlist = {line.strip() for line in shortlist_path.read_text(encoding="utf-8").splitlines() if line.strip()}
+    selected = [(name, data) for name, data in members if name in shortlist]
+    missing = shortlist - {name for name, _ in selected}
+    for name in sorted(missing):
+        message = "WARN: shortlist member not found in selected ZIP inputs: {}".format(name)
+        print(message, file=sys.stderr, flush=True)
+        with (output_dir / ERROR_LOG_NAME).open("a", encoding="utf-8") as log:
+            log.write(message + "\n")
+
+    checkpoint_path = output_dir / CHECKPOINT_NAME
+    previous = {} if args.no_resume else read_checkpoint(checkpoint_path)
+    # Reuse only results for the current shortlist, never unrelated old entries.
+    results: Dict[str, Result] = {name: previous[name] for name, _ in selected if name in previous}
+    initial_count = len(results)
+    pending = [(name, data) for name, data in selected if name not in results]
+    timeouts = sum(count_timeout_errors(result) for result in results.values())
+    errors = sum(has_airfoil_error(result) for result in results.values())
+    start = time.monotonic()
+
+    mode = "w" if args.no_resume else "a"
+    with checkpoint_path.open(mode, encoding="utf-8") as checkpoint, \
+            (output_dir / ERROR_LOG_NAME).open("a", encoding="utf-8") as log:
+        for name, polars, flags, diagnostics in iter_airfoil_sweeps(
+            pending, xfoil_path, args.timeout, args.workers
+        ):
+            # Persist the completed airfoil before displaying progress.
+            result = calculate_airfoil_metrics(name, polars, flags)
+            append_checkpoint(checkpoint, result)
+            append_error_log(log, name, diagnostics)
+            if flags:
+                append_error_log(log, name, [
+                    "{} EXECUTION_FLAGS: {}".format(name, ";".join(sorted(set(flags))))
+                ])
+            # Summarize derived metric problems separately from execution flags.
+            metric_flags = [
+                str(flag) for flag in result.get("flags", [])
+                if str(flag).startswith(("OOB_SENS_", "MISSING_SENS_", "MISSING_RE_"))
+                or str(flag) in {"NON_POSITIVE_MAX_CL_CD", "NO_CONVERGED_DATA"}
+            ]
+            if metric_flags:
+                append_error_log(log, name, ["{} METRIC_FLAGS: {}".format(name, ";".join(metric_flags))])
+            results[name] = result
+            timeouts += count_timeout_errors(result)
+            errors += has_airfoil_error(result)
+            elapsed = time.monotonic() - start
+            # Exclude resumed work from the observed throughput used for ETA.
+            newly_completed = len(results) - initial_count
+            rate = newly_completed / elapsed if elapsed > 0.0 else 0.0
+            eta = (len(selected) - len(results)) / rate if rate > 0.0 else 0.0
+            converged = int(result["converged_re_count"])
+            max_ratio = float(result["max_cl_cd"])
+            status = ("max_cl_cd={:.4f}".format(max_ratio) if converged > 0 and max_ratio > 0.0
+                      else "flags={}".format(";".join(str(flag) for flag in result["flags"])))
+            print("[Stage 2] Progress: {} | {}/{} completed | converged={}/{} | {} | "
+                  "elapsed {:.1f}s | ETA {:.1f}s | timeouts={} | errors={}".format(
+                      name, len(results), len(selected), converged, len(RE_VALUES),
+                      status, elapsed, eta, timeouts, errors
+                  ), flush=True)
+
+    # Rank only shortlisted results, preserving ZIP order for equal scores.
+    ranked = normalize_and_rank(results[name] for name, _ in selected if name in results)
+    ranking_path = output_dir / RANKING_NAME
+    write_ranking_csv(ranking_path, ranked)
+    try:
+        export_complete = export_top_polars(ranked, zip_path, xfoil_path, output_dir, args.timeout, args.workers)
+    except (OSError, zipfile.BadZipFile) as exc:
+        try:
+            report_issue(output_dir, "ERROR: could not export top polars: {!r}".format(exc))
+        except OSError as log_exc:
+            print("ERROR: could not write export error to log: {!r}".format(log_exc),
+                  file=sys.stderr, flush=True)
+        export_complete = False
+    print("Wrote {} rankings to {}".format(len(ranked), ranking_path))
+    print("Top polars: {}".format(output_dir / "top10_polars"))
+    print("Checkpoint: {}".format(checkpoint_path))
+    print("Errors/log: {}".format(output_dir / ERROR_LOG_NAME))
+    return export_complete
+
+
+def main() -> int:
+    """Run the requested screening stages and return an exit status.
+
+    Parameters
+    ----------
+    None
+        Inputs and options are resolved from the script directory and CLI.
+
+    Returns
+    -------
+    int
+        Zero on success, or one for missing inputs or output/export failure.
+
+    Edge Cases
+    ----------
+    A Stage 2-only run requires an existing shortlist. After input checks, a
+    fresh run truncates only the selected stages' checkpoints and shared error
+    log. A nonzero return also signals a failed or mismatched top-polar export.
+    """
+    args = parse_args()
+    try:
+        zip_path = SCRIPT_DIR / ZIP_NAME
+        xfoil_path = resolve_xfoil(SCRIPT_DIR)
+        shortlist_path = args.shortlist if args.shortlist is not None else SCRIPT_DIR / STAGE1_SHORTLIST_NAME
+        if not zip_path.is_file():
+            report_issue(SCRIPT_DIR, "ERROR: missing {}".format(zip_path))
+            return 1
+        if xfoil_path is None:
+            report_issue(SCRIPT_DIR, "ERROR: xfoil.exe was not found beside the script or on PATH")
+            return 1
+        if args.stage == "2" and not shortlist_path.is_file():
+            report_issue(SCRIPT_DIR, "ERROR: Stage 2 shortlist not found: {}".format(shortlist_path))
+            return 1
+
+        # Truncate the log before discovery so fresh-run warnings are retained.
+        members: List[Tuple[str, bytes]] = []
+        log_mode = "w" if args.no_resume else "a"
+        with (SCRIPT_DIR / ERROR_LOG_NAME).open(log_mode, encoding="utf-8") as log:
+            # The ZIP limit is applied before the Stage 2 shortlist is loaded.
+            if args.stage == "2" and args.limit is not None:
+                warning = (
+                    "WARN: --stage 2 with --limit={} limits ZIP members before shortlist filtering; "
+                    "shortlisted airfoils beyond the first {} readable entries may be excluded."
+                ).format(args.limit, args.limit)
+                print(warning, file=sys.stderr, flush=True)
+                log.write(warning + "\n")
+                log.flush()
+
+            # Task threads receive shared immutable bytes from readable entries.
+            with zipfile.ZipFile(zip_path, "r") as archive:
+                for info in archive.infolist():
+                    if info.is_dir() or not zip_member_is_airfoil(info.filename):
+                        continue
+                    if args.limit is not None and len(members) >= args.limit:
+                        break
+                    try:
+                        members.append((info.filename, archive.read(info)))
+                    except (OSError, zipfile.BadZipFile) as exc:
+                        # Isolate a corrupt member so later airfoils still run.
+                        warning = "WARN: could not read {}: {!r}".format(info.filename, exc)
+                        print(warning, file=sys.stderr, flush=True)
+                        log.write(warning + "\n")
+                        log.flush()
+
+        # A combined run writes Stage 1 outputs before Stage 2 reads its list.
+        if args.stage in ("1", "both"):
+            run_stage1_prefilter(members, xfoil_path, args, SCRIPT_DIR)
+        if args.stage in ("2", "both"):
+            if not run_stage2_ranking(members, shortlist_path, zip_path, xfoil_path, args, SCRIPT_DIR):
+                return 1
+    except (OSError, zipfile.BadZipFile) as exc:
+        try:
+            report_issue(SCRIPT_DIR, "ERROR: {}".format(exc))
+        except OSError as log_exc:
+            print("ERROR: could not write error to log: {!r}".format(log_exc),
+                  file=sys.stderr, flush=True)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        exit_code = main()
+    except Exception:
+        # Preserve Python's traceback while recording unexpected failures.
+        try:
+            append_log_message(SCRIPT_DIR, traceback.format_exc().rstrip())
+        except OSError as exc:
+            print("ERROR: could not write traceback to log: {!r}".format(exc),
+                  file=sys.stderr, flush=True)
+        raise
+    raise SystemExit(exit_code)

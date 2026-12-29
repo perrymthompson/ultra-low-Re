@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Runtime state and generated ranking outputs
+run_errors.log
+checkpoint_results.jsonl
+stage1_checkpoint.jsonl
+stage1_prefilter.csv
+stage1_shortlist.txt
+airfoil_rankings.csv
+top10_polars/
