@@ -6,6 +6,11 @@ __pycache__/
 .ruff_cache/
 
 # Runtime state and generated ranking outputs
+polar_cache.sqlite3
+polar_cache.sqlite3-journal
+polar_cache.sqlite3-shm
+polar_cache.sqlite3-wal
+runs/
 run_errors.log
 checkpoint_results.jsonl
 stage1_checkpoint.jsonl

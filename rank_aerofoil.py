@@ -3,10 +3,10 @@ Screen and rank Selig-format airfoils with parallel XFOIL polars.
 
 Purpose
 -------
-Stage 1 runs one polar per .dat member, at Re=60,000 by default. A polar with
+Stage 1 runs one polar per .dat member, at Re=50,000 by default. A polar with
 any physically implausible row is rejected as a whole. A profile passes when
-its accepted polar has data and a positive peak CL/CD. The highest
-25% of passing profiles are shortlisted by default, rounded up.
+its accepted polar has data and a positive peak CL/CD. All passing profiles
+are shortlisted by default (100%).
 
 Stage 2 runs 11 Reynolds sweeps (10,000 through 110,000) for that shortlist.
 Its score combines 60% peak CL/CD, 20% summed per-Re peak CL/CD at 10k-70k,
@@ -20,51 +20,47 @@ those processes, and each task uses its own temporary directory.
 Inputs
 ------
 - coord_seligFmt.zip in the directory containing this script; nested .dat members
-  are accepted unless any path component is hidden or named __MACOSX.
+  are accepted unless any path component is hidden or named __MACOSX. This
+  archive was modified by adding a few more .dat files.
 - xfoil.exe in the same directory, or on system PATH if not found there.
 
 Options and resume behavior
 ---------------------------
---stage chooses 1, 2, or both (default). --stage1-re changes the screening Re,
---keep-pct changes the percentage of passing profiles, and --shortlist supplies
-the Stage 2 member-name list. In a combined run, a supplied --shortlist overrides
-the generated list for Stage 2. --workers defaults to the logical CPU count
-(or 4 if unavailable); --timeout defaults to 60 seconds per XFOIL process.
---limit restricts readable ZIP members before Stage 2 shortlist filtering.
+--stage chooses 1, 2, or both (default). --stage1-re changes the screening Re
+(default 50,000), --keep-pct changes the passing-profile percentage (default
+100), and --shortlist supplies the Stage 2 member-name list. In a combined run,
+a supplied --shortlist overrides the generated list for Stage 2. --workers
+defaults to the logical CPU count (or 4 if unavailable); --timeout defaults to
+60 seconds per XFOIL process. --limit restricts readable ZIP members.
 
-Stage 1 resumes matching member names only when the stored screening Re matches;
-Stage 2 resumes matching shortlisted member names. Neither checkpoint verifies
-input bytes, timeout, or XFOIL version. Use --no-resume to recalculate after
-changing those inputs or settings; it resets the selected stages' checkpoints
-and the shared error log. A Stage 2-only run requires an existing shortlist.
+Each invocation writes into its own timestamped directory under runs/. A local
+SQLite cache reuses completed polar results when the airfoil bytes, XFOIL binary,
+Reynolds number, and command protocol match. Timeouts and process crashes are
+not cached. Use --no-resume to bypass the cache and recalculate. Stage 2-only
+runs use the latest Stage 1 shortlist, or an explicit --shortlist.
 
 CLI usage
 ---------
   python rank_aerofoil.py --limit 10 --workers 8
-  python rank_aerofoil.py --stage 1 --stage1-re 60000 --keep-pct 25
-  python rank_aerofoil.py --stage 2 --shortlist stage1_shortlist.txt
+  python rank_aerofoil.py --stage 1 --stage1-re 50000 --keep-pct 100
+  python rank_aerofoil.py --stage 2 --shortlist runs/<run-id>/stage1_shortlist.txt
   python rank_aerofoil.py --stage both --timeout 60 --no-resume
 
 Outputs
 -------
-- stage1_checkpoint.jsonl: one raw Stage 1 result per completed profile.
-- stage1_prefilter.csv: all screened profiles ranked by convergence and peak.
-- stage1_shortlist.txt: selected ZIP member names, one per line.
-- checkpoint_results.jsonl: raw Stage 2 metrics, without full polar tables.
-- airfoil_rankings.csv: normalized Stage 2 metrics and composite rankings.
-- top10_polars/: filtered polar CSVs rerun for up to ten eligible profiles.
-- run_errors.log: execution diagnostics, metric flags, and reported issues.
+- runs/<run-id>/: unique per-invocation exports, checkpoints, shortlist and log.
+- polar_cache.sqlite3: local cache of completed per-airfoil/Reynolds polars.
 
 The Stage 1 CSV and new checkpoint entries use Reynolds-neutral metric names;
 stage1_re identifies the actual screening Re. The CSV metric columns are
 max_cl_cd, opt_alpha, and converged, replacing their former *_50k names.
 Older checkpoint entries with legacy names are still accepted, without
 rewriting the existing file.
-Changing the Stage 1 Re causes prior results at another Re to be recalculated.
-A Stage 2-only run uses its existing shortlist, so run Stage 1 again to update
-that shortlist. Top-ten polars are rerun, not recovered from checkpoints, so
-their metrics can differ from the ranking; discrepancies are reported. Logging
-requires a writable run_errors.log in the script directory.
+Changing Stage 1 Re, airfoil bytes, XFOIL executable, or command protocol
+produces a distinct cache entry. The cache and run outputs are local and should
+not be committed. A Stage 2-only run uses the most recent Stage 1 shortlist
+unless one is supplied. Top-ten polar exports are written into the current
+run's output directory and can reuse the SQLite cache.
 """
 
 # Future annotations keep result and mapping type hints independent of the
@@ -76,24 +72,29 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import csv
+import hashlib
 import json
 import math
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import zipfile
+from contextlib import nullcontext
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, TextIO, Tuple
+from uuid import uuid4
 
 
-# Resolve all persistent inputs and outputs from the script's own directory.
-# This prevents shell working-directory changes from selecting another ZIP,
-# executable, checkpoint, or log.
+# Resolve inputs, cache, and the run-output root from the script's directory.
+# This keeps shell working-directory changes from selecting different assets.
 SCRIPT_DIR = Path(__file__).resolve().parent
 # Inputs and outputs are anchored to the script directory, not the current shell.
 XFOIL_ENV_NAME = "xfoil.exe"
@@ -104,6 +105,10 @@ STAGE1_RANKING_NAME = "stage1_prefilter.csv"
 STAGE1_SHORTLIST_NAME = "stage1_shortlist.txt"
 RANKING_NAME = "airfoil_rankings.csv"
 ERROR_LOG_NAME = "run_errors.log"
+CACHE_DB_NAME = "polar_cache.sqlite3"
+RUNS_DIR_NAME = "runs"
+# Increment when XFOIL output parsing or physical-polar validation changes.
+POLAR_CACHE_VERSION = 1
 # The full search and the lower-Re sum deliberately use different Re ranges.
 RE_VALUES = tuple(range(10_000, 110_001, 10_000))
 SUM_RE_VALUES = tuple(range(10_000, 70_001, 10_000))
@@ -121,6 +126,136 @@ Polars = Dict[int, Dict[float, PolarRecord]]
 Members = Sequence[Tuple[str, bytes]]
 # A task result ties every worker output back to its ZIP member and Reynolds number.
 TaskResult = Tuple[str, int, Optional[Dict[float, PolarRecord]], List[str], str]
+CachedPolarResult = Tuple[Optional[Dict[float, PolarRecord]], List[str], str]
+
+
+class PolarCache:
+    """Persist completed XFOIL polar results and reuse matching inputs."""
+
+    def __init__(self, database_path: Path, xfoil_path: Path) -> None:
+        self._xfoil_sha256 = self._file_sha256(xfoil_path)
+        self._connection = sqlite3.connect(str(database_path), timeout=30.0, check_same_thread=False)
+        self._lock = threading.Lock()
+        try:
+            with self._lock:
+                self._connection.execute("PRAGMA journal_mode=WAL")
+                self._connection.execute("PRAGMA busy_timeout=30000")
+                self._connection.execute(
+                    "CREATE TABLE IF NOT EXISTS polar_cache ("
+                    "cache_key TEXT PRIMARY KEY, result_json TEXT NOT NULL, "
+                    "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+                )
+                self._connection.commit()
+        except sqlite3.Error:
+            self._connection.close()
+            raise
+
+    @staticmethod
+    def _file_sha256(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def _cache_key(self, dat_bytes: bytes, reynolds: int) -> str:
+        inputs = (
+            str(POLAR_CACHE_VERSION),
+            hashlib.sha256(dat_bytes).hexdigest(),
+            self._xfoil_sha256,
+            hashlib.sha256(build_xfoil_commands(reynolds).encode("utf-8")).hexdigest(),
+        )
+        return hashlib.sha256("\0".join(inputs).encode("ascii")).hexdigest()
+
+    def get(self, dat_bytes: bytes, reynolds: int) -> Optional[CachedPolarResult]:
+        cache_key = self._cache_key(dat_bytes, reynolds)
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT result_json FROM polar_cache WHERE cache_key = ?", (cache_key,)
+            ).fetchone()
+        if row is None:
+            return None
+
+        try:
+            cached = json.loads(row[0])
+            encoded_records = cached["records"]
+            records = None if encoded_records is None else {
+                float(item[0]): (float(item[1]), float(item[2]), float(item[3]))
+                for item in encoded_records
+            }
+            return records, list(cached["flags"]), str(cached["diagnostic"])
+        except (IndexError, KeyError, OverflowError, TypeError, ValueError) as exc:
+            raise sqlite3.DatabaseError("invalid polar cache entry: {!r}".format(exc)) from exc
+
+    def put(
+        self,
+        dat_bytes: bytes,
+        reynolds: int,
+        result: CachedPolarResult,
+    ) -> None:
+        records, flags, diagnostic = result
+        if any(
+            flag == "WORKER_EXCEPTION"
+            or flag.startswith(("CRASH_RE_", "TIMEOUT_RE_", "XFOIL_POLAR_CLEAN_ERROR"))
+            for flag in flags
+        ):
+            return
+        encoded_records = None if records is None else [
+            [key, record[0], record[1], record[2]]
+            for key, record in sorted(records.items())
+        ]
+        result_json = json.dumps({
+            "records": encoded_records,
+            "flags": flags,
+            "diagnostic": diagnostic,
+        }, separators=(",", ":"), sort_keys=True)
+        cache_key = self._cache_key(dat_bytes, reynolds)
+        with self._lock:
+            self._connection.execute(
+                "INSERT OR REPLACE INTO polar_cache (cache_key, result_json) VALUES (?, ?)",
+                (cache_key, result_json),
+            )
+            self._connection.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._connection.close()
+
+    def __enter__(self) -> "PolarCache":
+        return self
+
+    def __exit__(self, _exc_type: object, _exc_value: object, _traceback: object) -> None:
+        self.close()
+
+
+LAST_RUN_OUTPUT_DIR: Optional[Path] = None
+
+
+def create_run_output_dir(script_dir: Path) -> Path:
+    """Create a unique output directory for one invocation."""
+    runs_dir = script_dir / RUNS_DIR_NAME
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    output_dir = runs_dir / "{}-{}".format(timestamp, uuid4().hex[:8])
+    output_dir.mkdir()
+    return output_dir
+
+
+def find_latest_shortlist(script_dir: Path) -> Optional[Path]:
+    """Find the newest generated Stage 1 shortlist, including a legacy root file."""
+    runs_dir = script_dir / RUNS_DIR_NAME
+    if runs_dir.is_dir():
+        run_dirs = sorted(
+            (path for path in runs_dir.iterdir() if path.is_dir()),
+            key=lambda path: path.stat().st_mtime_ns,
+            reverse=True,
+        )
+        for run_dir in run_dirs:
+            shortlist = run_dir / STAGE1_SHORTLIST_NAME
+            if shortlist.is_file():
+                return shortlist
+    legacy_shortlist = script_dir / STAGE1_SHORTLIST_NAME
+    return legacy_shortlist if legacy_shortlist.is_file() else None
 
 
 def resolve_xfoil(script_dir: Path) -> Optional[Path]:
@@ -565,6 +700,7 @@ def run_single_re_task(
     xfoil_path: Path,
     reynolds: int,
     timeout_seconds: float,
+    cache: Optional[PolarCache] = None,
 ) -> TaskResult:
     """Run one Reynolds polar in its own temporary directory.
 
@@ -580,6 +716,8 @@ def run_single_re_task(
         Reynolds number for this isolated task.
     timeout_seconds : float
         Hard timeout for the XFOIL subprocess.
+    cache : Optional[PolarCache]
+        Persistent cache shared by the current invocation.
 
     Returns
     -------
@@ -589,19 +727,27 @@ def run_single_re_task(
     Edge Cases
     ----------
     Setup failures are returned as WORKER_EXCEPTION diagnostics; malformed data
-    is passed through to XFOIL.
+    is passed through to XFOIL. Transient process failures are not cached.
     """
+    cached_result = cache.get(dat_bytes, reynolds) if cache is not None else None
+    if cached_result is not None:
+        records, flags, diagnostic = cached_result
+        return dat_filename, reynolds, records, flags, diagnostic
+
     try:
-        # Isolate all files per task so different Reynolds numbers can overlap.
         with tempfile.TemporaryDirectory(prefix="rank_aerofoil_") as tmp:
+            # Isolate all files per task so different Reynolds numbers can overlap.
             temp_dir = Path(tmp)
             (temp_dir / "foil.dat").write_bytes(dat_bytes)
             records, flags, diagnostic = execute_polar(xfoil_path, temp_dir, reynolds, timeout_seconds)
-            return dat_filename, reynolds, records, flags, diagnostic
     except Exception as exc:
         return dat_filename, reynolds, None, ["WORKER_EXCEPTION"], (
             "Re={} WORKER_EXCEPTION: {!r}".format(reynolds, exc)
         )
+    result = (records, flags, diagnostic)
+    if cache is not None:
+        cache.put(dat_bytes, reynolds, result)
+    return dat_filename, reynolds, records, flags, diagnostic
 
 
 def iter_re_results(
@@ -610,6 +756,7 @@ def iter_re_results(
     xfoil_path: Path,
     timeout_seconds: float,
     workers: int,
+    cache: Optional[PolarCache] = None,
 ) -> Iterator[TaskResult]:
     """Yield completed isolated tasks while bounding the thread-pool queue.
 
@@ -625,6 +772,8 @@ def iter_re_results(
         Per-task timeout.
     workers : int
         Maximum concurrent subprocesses.
+    cache : Optional[PolarCache]
+        Persistent cache shared by worker threads.
 
     Returns
     -------
@@ -656,7 +805,9 @@ def iter_re_results(
                 except StopIteration:
                     exhausted = True
                     break
-                future = executor.submit(run_single_re_task, name, data, xfoil_path, reynolds, timeout_seconds)
+                future = executor.submit(
+                    run_single_re_task, name, data, xfoil_path, reynolds, timeout_seconds, cache
+                )
                 futures[future] = (name, reynolds)
             if not futures:
                 break
@@ -666,6 +817,8 @@ def iter_re_results(
                 name, reynolds = futures.pop(future)
                 try:
                     result = future.result()
+                except sqlite3.Error:
+                    raise
                 except Exception as exc:
                     result = (name, reynolds, None, ["WORKER_EXCEPTION"],
                               "Re={} WORKER_FUTURE_EXCEPTION: {!r}".format(reynolds, exc))
@@ -677,6 +830,7 @@ def iter_airfoil_sweeps(
     xfoil_path: Path,
     timeout_seconds: float,
     workers: int,
+    cache: Optional[PolarCache] = None,
 ) -> Iterator[Tuple[str, Polars, List[str], List[str]]]:
     """Aggregate task results and yield each airfoil after all Reynolds runs.
 
@@ -690,6 +844,8 @@ def iter_airfoil_sweeps(
         Per-task timeout.
     workers : int
         Maximum concurrent subprocesses.
+    cache : Optional[PolarCache]
+        Persistent cache shared by worker threads.
 
     Returns
     -------
@@ -707,7 +863,7 @@ def iter_airfoil_sweeps(
     flags_by_name: Dict[str, List[str]] = {}
     logs_by_name: Dict[str, List[str]] = {}
     for name, reynolds, records, flags, diagnostic in iter_re_results(
-        members, RE_VALUES, xfoil_path, timeout_seconds, workers
+        members, RE_VALUES, xfoil_path, timeout_seconds, workers, cache
     ):
         # Create state when the first Re completes, not when work is submitted.
         if name not in pending:
@@ -751,8 +907,7 @@ def read_checkpoint(checkpoint_path: Path) -> Dict[str, Result]:
     completed: Dict[str, Result] = {}
     if not checkpoint_path.is_file():
         return completed
-    # JSON Lines allows successful profiles to be flushed one at a time and
-    # permits a rerun to resume after only a prefix of the work completed.
+    # JSON Lines lets each completed profile be flushed and recovered incrementally.
     with checkpoint_path.open("r", encoding="utf-8") as handle:
         for line_no, line in enumerate(handle, 1):
             if not line.strip():
@@ -984,7 +1139,7 @@ def append_log_message(output_dir: Path, message: str) -> None:
 
 
 def report_issue(output_dir: Path, message: str) -> None:
-    """Report a diagnostic to stderr and the shared error log.
+    """Report a diagnostic to stderr and this run's error log.
 
     Parameters
     ----------
@@ -1013,8 +1168,9 @@ def export_top_polars(
     output_dir: Path,
     timeout_seconds: float,
     workers: int,
+    cache: Optional[PolarCache] = None,
 ) -> bool:
-    """Rerun and export filtered polars for up to ten eligible ranked airfoils.
+    """Export filtered polars for up to ten eligible ranked airfoils.
 
     Parameters
     ----------
@@ -1027,25 +1183,28 @@ def export_top_polars(
     output_dir : Path
         Parent of the top10_polars directory.
     timeout_seconds : float
-        Per-Reynolds XFOIL timeout for the rerun.
+        Per-Reynolds XFOIL timeout for uncached tasks.
     workers : int
         Maximum number of concurrent Reynolds tasks.
+    cache : Optional[PolarCache]
+        Persistent cache shared with the ranking stages.
 
     Returns
     -------
     bool
-        False if a selected airfoil cannot be exported or its rerun changes metrics.
+        False if a selected airfoil cannot be exported or its metrics disagree.
 
     Edge Cases
     ----------
-    Old CSVs are removed even if no airfoils qualify. Missing Reynolds data is
-    reported to stderr and the error log, and checkpoint metrics are compared
-    with the rerun. Missing Re data alone does not force failure if the remaining
+    Existing CSVs in a reused output directory are removed even if no airfoils
+    qualify. Missing Reynolds data is reported to stderr and the run log, and
+    checkpoint metrics are compared with the cached or newly computed sweeps.
+    Missing Re data alone does not force failure if the remaining
     data and recalculated scoring metrics match; a changed converged_re_count
     is only a warning. No usable data, worker exceptions, a missing member, or
     a scoring metric mismatch make the return value False.
     """
-    # Remove stale CSV outputs without deleting unrelated files in this folder.
+    # Normally this is a new run directory; cleanup also supports direct reuse.
     polar_dir = output_dir / "top10_polars"
     polar_dir.mkdir(parents=True, exist_ok=True)
     for path in polar_dir.iterdir():
@@ -1076,10 +1235,10 @@ def export_top_polars(
     if not work_members:
         return complete
 
-    # Export uses the same isolated, task-level sweep as Stage 2.
-    # Re-running is intentional: checkpoints store raw summary metrics only,
-    # not full angle-by-angle polar tables, so the export cannot be reconstructed.
-    for name, polars, flags, diagnostics in iter_airfoil_sweeps(work_members, xfoil_path, timeout_seconds, workers):
+    # Export uses the same task cache as Stage 2, avoiding another XFOIL run.
+    for name, polars, flags, diagnostics in iter_airfoil_sweeps(
+        work_members, xfoil_path, timeout_seconds, workers, cache
+    ):
         item = items_by_name[name]
         # Empty and absent per-Re mappings both count as missing export data.
         missing = [reynolds for reynolds in RE_VALUES if not polars.get(reynolds)]
@@ -1091,7 +1250,7 @@ def export_top_polars(
         if not any(polars.values()) or "WORKER_EXCEPTION" in flags:
             complete = False
 
-        # A rerun cannot guarantee identical data; report changed ranking metrics.
+        # Report cache or solver results that disagree with the ranking metrics.
         rerun = calculate_airfoil_metrics(str(item["dat_filename"]), polars, flags)
         metric_keys = (
             "max_cl_cd", "opt_re", "opt_alpha", "sum_cl_cd_10k_70k",
@@ -1106,13 +1265,13 @@ def export_top_polars(
             )
         ]
         if changed:
-            report_issue(output_dir, "WARN: polar rerun differs from ranking for {}: {}".format(
+            report_issue(output_dir, "WARN: polar export differs from ranking for {}: {}".format(
                 item["dat_filename"], ", ".join(changed)))
             complete = False
         elif int(item.get("converged_re_count", 0)) != int(rerun["converged_re_count"]):
             report_issue(
                 output_dir,
-                "WARN: polar rerun converged_re_count differed for {} ({} -> {}), scoring metrics unchanged".format(
+                "WARN: polar export converged_re_count differed for {} ({} -> {}), scoring metrics unchanged".format(
                     item["dat_filename"], item.get("converged_re_count"), rerun["converged_re_count"]
                 ),
             )
@@ -1186,8 +1345,10 @@ class LoggingArgumentParser(argparse.ArgumentParser):
 
     def error(self, message: str) -> None:
         """Append the argument error and preserve argparse's stderr behavior."""
+        global LAST_RUN_OUTPUT_DIR
         try:
-            append_log_message(SCRIPT_DIR, "{}: error: {}".format(self.prog, message))
+            LAST_RUN_OUTPUT_DIR = create_run_output_dir(SCRIPT_DIR)
+            append_log_message(LAST_RUN_OUTPUT_DIR, "{}: error: {}".format(self.prog, message))
         except OSError as exc:
             print("ERROR: could not write argument error to log: {!r}".format(exc),
                   file=sys.stderr, flush=True)
@@ -1214,17 +1375,25 @@ def parse_args() -> argparse.Namespace:
     Stage 1 Re must be positive, and keep percentage must be finite in (0, 100].
     Invalid arguments are logged before argparse exits.
     """
-    # ArgumentParser is subclassed so a bad CLI value is recorded in the same
-    # shared run-errors log used for missing inputs and XFOIL failures.
+    # ArgumentParser is subclassed so each invalid invocation gets its own log.
     parser = LoggingArgumentParser(description="Parallel XFOIL airfoil screening and ranking")
     parser.add_argument("--limit", type=int, default=None, help="Evaluate only the first N airfoils")
     parser.add_argument("--workers", type=int, default=os.cpu_count() or 4, help="Parallel Reynolds task count")
     parser.add_argument("--timeout", type=float, default=60.0, help="Per-Re XFOIL timeout in seconds")
     parser.add_argument("--stage", choices=("1", "2", "both"), default="both", help="Screening stages to run")
-    parser.add_argument("--stage1-re", type=int, default=60_000, help="Stage 1 Reynolds number (default: 60000)")
-    parser.add_argument("--keep-pct", type=float, default=25.0, help="Percentage of passing Stage 1 profiles retained")
+    parser.add_argument("--stage1-re", type=int, default=50_000, help="Stage 1 Reynolds number (default: 50000)")
+    parser.add_argument(
+        "--keep-pct",
+        type=float,
+        default=100.0,
+        help="Percentage of passing Stage 1 profiles retained (default: 100)",
+    )
     parser.add_argument("--shortlist", type=Path, default=None, help="Stage 2 shortlist path")
-    parser.add_argument("--no-resume", action="store_true", help="Ignore existing checkpoint and start fresh")
+    parser.add_argument(
+        "--no-resume",
+        action="store_true",
+        help="Bypass the persistent polar cache and rerun XFOIL tasks",
+    )
     args = parser.parse_args()
 
     if args.limit is not None:
@@ -1301,6 +1470,7 @@ def run_stage1_prefilter(
     xfoil_path: Path,
     args: argparse.Namespace,
     output_dir: Path,
+    cache: Optional[PolarCache] = None,
 ) -> None:
     """Screen each airfoil once and write the ranked prefilter and shortlist.
 
@@ -1314,6 +1484,8 @@ def run_stage1_prefilter(
         Reynolds number, keep percentage, timeout, workers and resume options.
     output_dir : Path
         Directory for checkpoints, ranking, shortlist and error log.
+    cache : Optional[PolarCache]
+        Persistent cache shared with later stages.
 
     Returns
     -------
@@ -1354,7 +1526,7 @@ def run_stage1_prefilter(
     with checkpoint_path.open(mode, encoding="utf-8") as checkpoint, \
             (output_dir / ERROR_LOG_NAME).open("a", encoding="utf-8") as log:
         for name, reynolds, records, flags, diagnostic in iter_re_results(
-            pending, (args.stage1_re,), xfoil_path, args.timeout, args.workers
+            pending, (args.stage1_re,), xfoil_path, args.timeout, args.workers, cache
         ):
             # Retain only a positive efficiency peak; failed sweeps score zero.
             best_ratio = 0.0
@@ -1432,8 +1604,9 @@ def run_stage2_ranking(
     xfoil_path: Path,
     args: argparse.Namespace,
     output_dir: Path,
+    cache: Optional[PolarCache] = None,
 ) -> bool:
-    """Rank shortlisted airfoils and rerun the top ten for polar export.
+    """Rank shortlisted airfoils and export top-ten polars.
 
     Parameters
     ----------
@@ -1449,6 +1622,8 @@ def run_stage2_ranking(
         Timeout, worker count and resume settings.
     output_dir : Path
         Directory for ranking, checkpoint, log and polar exports.
+    cache : Optional[PolarCache]
+        Persistent cache shared with Stage 1 and polar exports.
 
     Returns
     -------
@@ -1459,8 +1634,9 @@ def run_stage2_ranking(
     ----------
     A missing shortlist raises FileNotFoundError. Unavailable names are reported
     and excluded; checkpoint entries outside the current shortlist are ignored.
-    Reusing a checkpoint does not verify its input data or XFOIL settings.
-    An empty shortlist writes an empty ranking and clears stale polar CSVs.
+    JSON checkpoints are scoped to this output directory; the SQLite polar
+    cache fingerprints the geometry, solver, Reynolds number, and command set.
+    An empty shortlist writes an empty ranking.
     """
     if not shortlist_path.is_file():
         raise FileNotFoundError("Stage 2 shortlist not found: {}".format(shortlist_path))
@@ -1488,7 +1664,7 @@ def run_stage2_ranking(
     with checkpoint_path.open(mode, encoding="utf-8") as checkpoint, \
             (output_dir / ERROR_LOG_NAME).open("a", encoding="utf-8") as log:
         for name, polars, flags, diagnostics in iter_airfoil_sweeps(
-            pending, xfoil_path, args.timeout, args.workers
+            pending, xfoil_path, args.timeout, args.workers, cache
         ):
             # Persist the completed airfoil before displaying progress.
             result = calculate_airfoil_metrics(name, polars, flags)
@@ -1529,7 +1705,9 @@ def run_stage2_ranking(
     ranking_path = output_dir / RANKING_NAME
     write_ranking_csv(ranking_path, ranked)
     try:
-        export_complete = export_top_polars(ranked, zip_path, xfoil_path, output_dir, args.timeout, args.workers)
+        export_complete = export_top_polars(
+            ranked, zip_path, xfoil_path, output_dir, args.timeout, args.workers, cache
+        )
     except (OSError, zipfile.BadZipFile) as exc:
         try:
             report_issue(output_dir, "ERROR: could not export top polars: {!r}".format(exc))
@@ -1559,29 +1737,39 @@ def main() -> int:
 
     Edge Cases
     ----------
-    A Stage 2-only run requires an existing shortlist. After input checks, a
-    fresh run truncates only the selected stages' checkpoints and shared error
-    log. A nonzero return also signals a failed or mismatched top-polar export.
+    Every run receives a unique output directory. Stage 2-only runs use an
+    explicit shortlist or the latest generated Stage 1 shortlist. A nonzero
+    return also signals a failed or mismatched top-polar export.
     """
+    global LAST_RUN_OUTPUT_DIR
+    LAST_RUN_OUTPUT_DIR = None
     args = parse_args()
+    output_dir = SCRIPT_DIR
     try:
+        output_dir = create_run_output_dir(SCRIPT_DIR)
+        LAST_RUN_OUTPUT_DIR = output_dir
         zip_path = SCRIPT_DIR / ZIP_NAME
         xfoil_path = resolve_xfoil(SCRIPT_DIR)
-        shortlist_path = args.shortlist if args.shortlist is not None else SCRIPT_DIR / STAGE1_SHORTLIST_NAME
         if not zip_path.is_file():
-            report_issue(SCRIPT_DIR, "ERROR: missing {}".format(zip_path))
+            report_issue(output_dir, "ERROR: missing {}".format(zip_path))
             return 1
         if xfoil_path is None:
-            report_issue(SCRIPT_DIR, "ERROR: xfoil.exe was not found beside the script or on PATH")
+            report_issue(output_dir, "ERROR: xfoil.exe was not found beside the script or on PATH")
             return 1
-        if args.stage == "2" and not shortlist_path.is_file():
-            report_issue(SCRIPT_DIR, "ERROR: Stage 2 shortlist not found: {}".format(shortlist_path))
-            return 1
+        if args.stage == "2":
+            shortlist_path = args.shortlist or find_latest_shortlist(SCRIPT_DIR)
+            if shortlist_path is None:
+                report_issue(output_dir, "ERROR: Stage 2 shortlist not found; run Stage 1 or pass --shortlist")
+                return 1
+            if not shortlist_path.is_file():
+                report_issue(output_dir, "ERROR: Stage 2 shortlist not found: {}".format(shortlist_path))
+                return 1
+        else:
+            shortlist_path = args.shortlist or output_dir / STAGE1_SHORTLIST_NAME
 
-        # Truncate the log before discovery so fresh-run warnings are retained.
+        # Each run writes diagnostics only into its own output directory.
         members: List[Tuple[str, bytes]] = []
-        log_mode = "w" if args.no_resume else "a"
-        with (SCRIPT_DIR / ERROR_LOG_NAME).open(log_mode, encoding="utf-8") as log:
+        with (output_dir / ERROR_LOG_NAME).open("w", encoding="utf-8") as log:
             # The ZIP limit is applied before the Stage 2 shortlist is loaded.
             if args.stage == "2" and args.limit is not None:
                 warning = (
@@ -1608,15 +1796,21 @@ def main() -> int:
                         log.write(warning + "\n")
                         log.flush()
 
-        # A combined run writes Stage 1 outputs before Stage 2 reads its list.
-        if args.stage in ("1", "both"):
-            run_stage1_prefilter(members, xfoil_path, args, SCRIPT_DIR)
-        if args.stage in ("2", "both"):
-            if not run_stage2_ranking(members, shortlist_path, zip_path, xfoil_path, args, SCRIPT_DIR):
-                return 1
-    except (OSError, zipfile.BadZipFile) as exc:
+        cache_context = nullcontext(None) if args.no_resume else PolarCache(
+            SCRIPT_DIR / CACHE_DB_NAME, xfoil_path
+        )
+        with cache_context as cache:
+            # A combined run writes its shortlist before Stage 2 reads it.
+            if args.stage in ("1", "both"):
+                run_stage1_prefilter(members, xfoil_path, args, output_dir, cache)
+            if args.stage in ("2", "both"):
+                if not run_stage2_ranking(
+                    members, shortlist_path, zip_path, xfoil_path, args, output_dir, cache
+                ):
+                    return 1
+    except (OSError, sqlite3.Error, zipfile.BadZipFile) as exc:
         try:
-            report_issue(SCRIPT_DIR, "ERROR: {}".format(exc))
+            report_issue(output_dir, "ERROR: {}".format(exc))
         except OSError as log_exc:
             print("ERROR: could not write error to log: {!r}".format(log_exc),
                   file=sys.stderr, flush=True)
@@ -1630,7 +1824,7 @@ if __name__ == "__main__":
     except Exception:
         # Preserve Python's traceback while recording unexpected failures.
         try:
-            append_log_message(SCRIPT_DIR, traceback.format_exc().rstrip())
+            append_log_message(LAST_RUN_OUTPUT_DIR or SCRIPT_DIR, traceback.format_exc().rstrip())
         except OSError as exc:
             print("ERROR: could not write traceback to log: {!r}".format(exc),
                   file=sys.stderr, flush=True)

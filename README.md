@@ -8,7 +8,8 @@ Keep these files together in this folder:
 
 - `rank_aerofoil.py` — the ranking program.
 - `xfoil.exe` — the XFOIL executable.
-- `coord_seligFmt.zip` — the airfoil coordinate archive.
+- `coord_seligFmt.zip` — the airfoil coordinate archive; it was modified by
+  adding a few more `.dat` files.
 
 The program uses only the Python standard library; no packages need to be installed.
 
@@ -26,18 +27,30 @@ Run the tests:
 .\.venv\Scripts\python.exe -m unittest test_rank_aerofoil.py
 ```
 
-Run both ranking stages:
+Run both ranking stages. Stage 1 defaults to Re=50,000 and keeps 100% of
+profiles that produce an accepted polar with positive peak CL/CD:
 
 ```powershell
 .\.venv\Scripts\python.exe rank_aerofoil.py
 ```
 
-Use `--help` for the available options. A fresh combined run creates its own
-checkpoints and shortlist. A Stage 2-only run requires an existing
-`stage1_shortlist.txt` or a path supplied with `--shortlist`.
+Use `--help` for the available options. `--stage1-re` and `--keep-pct` override
+the Stage 1 defaults.
+
+## Run outputs and cache
+
+Every invocation writes its logs, checkpoints, rankings, shortlist, and polar
+exports to a unique timestamped directory under `runs/`. A Stage 2-only run
+uses the latest generated Stage 1 shortlist; pass `--shortlist <path>` to
+select a different one.
+
+The local `polar_cache.sqlite3` database reuses completed XFOIL polars across
+runs and stages when the airfoil bytes, XFOIL executable, Reynolds number, and
+command protocol match. Timeouts and process crashes are retried rather than
+cached. Use `--no-resume` to bypass the cache and run XFOIL again.
 
 ## Generated files
 
-Checkpoints, logs, rankings, and exported polar files are runtime outputs and
-are excluded from Git. Keep the checkpoint files locally if you want a later
-run to resume prior work. Use `--no-resume` to recalculate the selected stages.
+The SQLite cache and all per-run outputs are local runtime data and are
+excluded from Git. The cache may be deleted to reclaim space; a later run will
+recompute the missing polars.
