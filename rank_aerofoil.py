@@ -26,6 +26,9 @@ Stage E finds each shortlisted profile's maximum CL across all accepted
 angles at Re=10,000 through 70,000. It ranks profiles with a positive maximum
 CL and keeps the best 50% by default, allowing partial Reynolds sweeps.
 
+Stage F checks the Stage E shortlist's thickness at two chordwise stations.
+It retains every passing airfoil in Stage E order, without ranking or XFOIL.
+
 Stage 2 runs 11 Reynolds sweeps (10,000 through 110,000) for that shortlist.
 Its score combines 60% peak CL/CD, 20% summed per-Re peak CL/CD at 10k-70k,
 10% sensitivity at plus/minus 3 degrees, and 10% peak CL. Metrics are min-max
@@ -44,8 +47,8 @@ Inputs
 
 Options and resume behavior
 ---------------------------
---stage chooses 1, 2, B, C, D, E, or all (default). --stage all runs Stage 1,
-B, C, D, and E; --stage both is an alias for all. Stage 2 remains available
+--stage chooses 1, 2, B, C, D, E, F, or all (default). --stage all runs Stage 1,
+B, C, D, E, and F; --stage both is an alias for all. Stage 2 remains available
 with --stage 2. --stage1-re changes the
 screening Re (default 50,000), --keep-pct changes the Stage 1 passing-profile
 percentage (default 100), and --stage-b-keep-pct changes Stage B's percentage
@@ -54,6 +57,8 @@ percentage (default 100), and --stage-b-keep-pct changes Stage B's percentage
 respective Stage D and E percentages (default 50 each).
 Standalone Stage 2 or B uses the latest Stage 1 shortlist; C, D, and E use the
 latest completed shortlist and accompanying checkpoint from the prior stage.
+Standalone F uses the latest completed Stage E shortlist, without needing XFOIL.
+--tip-chord-mm and --min-feature-mm set its dimensions (defaults 15 and 0.4 mm).
 --shortlist overrides the input list for standalone stages. A combined run
 feeds each newly generated shortlist to the next stage. --workers defaults to the
 logical CPU count (or 4 if unavailable); --timeout defaults to 60 seconds per
@@ -61,8 +66,10 @@ XFOIL process. --limit restricts readable ZIP members.
 
 Each invocation writes into its own timestamped directory under runs/. A local
 SQLite cache reuses completed polar results when the airfoil bytes, XFOIL binary,
-Reynolds number, and command protocol match. Timeouts and process crashes are
-not cached. Use --no-resume to bypass the cache and recalculate. Stage 2-only
+Reynolds number, and command protocol match. Normalized geometry is cached
+separately by original coordinate bytes and normalization version. Timeouts and
+process crashes are not cached. --no-resume bypasses all cache reads and writes.
+Stage 2-only
 runs use the latest Stage 1 shortlist, or an explicit --shortlist.
 
 CLI usage
@@ -73,13 +80,14 @@ CLI usage
   python rank_aerofoil.py --stage C --stage-c-keep-pct 50
   python rank_aerofoil.py --stage D --stage-d-keep-pct 50
   python rank_aerofoil.py --stage E --stage-e-keep-pct 50
+  python rank_aerofoil.py --stage F --tip-chord-mm 15 --min-feature-mm 0.4
   python rank_aerofoil.py --stage 2 --shortlist runs/<run-id>/stage1_shortlist.txt
   python rank_aerofoil.py --stage all --timeout 60 --no-resume
 
 Outputs
 -------
 - runs/<run-id>/: unique per-invocation exports, checkpoints, shortlist and log.
-- polar_cache.sqlite3: local cache of completed per-airfoil/Reynolds polars.
+- polar_cache.sqlite3: local cache of completed polars and normalized geometry.
 
 The Stage 1 CSV and new checkpoint entries use Reynolds-neutral metric names;
 stage1_re identifies the actual screening Re. The CSV metric columns are
@@ -95,6 +103,9 @@ Stage C retries missing cached polars and records missing points as zero.
 Stage D reuses the optimum-Re polar, caching any expanded/retried polar under
 its own command protocol, and flags missing points as failed.
 Stage E reuses the seven standard polars, rerunning any missing cache entries.
+Stage F normalizes x to 0-1 and scales y by the same span, then interpolates
+thickness at min_feature_mm/tip_chord_mm and its complement. Missing or
+ambiguous intersections fail. This two-station test is a printability heuristic.
 Top-ten polar exports are written into the current run's output directory by
 Stage 2 and can reuse the SQLite cache.
 """
@@ -125,7 +136,7 @@ import zipfile
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, TextIO, Tuple
+from typing import Dict, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Sequence, TextIO, Tuple
 from uuid import uuid4
 
 
@@ -151,12 +162,16 @@ STAGE_D_SHORTLIST_NAME = "stage_d_shortlist.txt"
 STAGE_E_CHECKPOINT_NAME = "stage_e_checkpoint.jsonl"
 STAGE_E_RANKING_NAME = "stage_e_prefilter.csv"
 STAGE_E_SHORTLIST_NAME = "stage_e_shortlist.txt"
+STAGE_F_CHECKPOINT_NAME = "stage_f_checkpoint.jsonl"
+STAGE_F_RESULTS_NAME = "stage_f_results.csv"
+STAGE_F_SHORTLIST_NAME = "stage_f_shortlist.txt"
 RANKING_NAME = "airfoil_rankings.csv"
 ERROR_LOG_NAME = "run_errors.log"
 CACHE_DB_NAME = "polar_cache.sqlite3"
 RUNS_DIR_NAME = "runs"
 # Increment when XFOIL output parsing or physical-polar validation changes.
 POLAR_CACHE_VERSION = 1
+GEOMETRY_CACHE_VERSION = 1
 # The full search and the lower-Re sum deliberately use different Re ranges.
 RE_VALUES = tuple(range(10_000, 110_001, 10_000))
 SUM_RE_VALUES = tuple(range(10_000, 70_001, 10_000))
@@ -176,6 +191,83 @@ Members = Sequence[Tuple[str, bytes]]
 # A task result ties every worker output back to its ZIP member and Reynolds number.
 TaskResult = Tuple[str, int, Optional[Dict[float, PolarRecord]], List[str], str]
 CachedPolarResult = Tuple[Optional[Dict[float, PolarRecord]], List[str], str]
+
+
+class GeometryError(ValueError):
+    """A coordinate file or its intersections cannot be evaluated safely."""
+
+
+class NormalizedGeometry(NamedTuple):
+    points: List[Tuple[float, float]]
+    original_x_min: float
+    original_x_max: float
+
+
+class GeometryCache:
+    """Persist normalized geometry independently of XFOIL and polar settings."""
+
+    def __init__(self, database_path: Path) -> None:
+        self._connection = sqlite3.connect(str(database_path), timeout=30.0)
+        try:
+            self._connection.execute("PRAGMA journal_mode=WAL")
+            self._connection.execute("PRAGMA busy_timeout=30000")
+            self._connection.execute(
+                "CREATE TABLE IF NOT EXISTS normalized_geometry ("
+                "cache_key TEXT PRIMARY KEY, geometry_json TEXT NOT NULL, "
+                "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+            )
+            self._connection.commit()
+        except sqlite3.Error:
+            self._connection.close()
+            raise
+
+    @staticmethod
+    def _cache_key(dat_bytes: bytes) -> str:
+        return "{}:{}".format(GEOMETRY_CACHE_VERSION, hashlib.sha256(dat_bytes).hexdigest())
+
+    def get(self, dat_bytes: bytes) -> Optional[NormalizedGeometry]:
+        row = self._connection.execute(
+            "SELECT geometry_json FROM normalized_geometry WHERE cache_key = ?",
+            (self._cache_key(dat_bytes),),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            encoded = json.loads(row[0])
+            points = [(float(point[0]), float(point[1])) for point in encoded["points"]]
+            x_min, x_max = float(encoded["original_x_min"]), float(encoded["original_x_max"])
+            if (
+                len(points) < 3 or not math.isfinite(x_min) or not math.isfinite(x_max)
+                or not math.isfinite(x_max - x_min) or x_min >= x_max
+                or any(not math.isfinite(x) or not math.isfinite(y) for x, y in points)
+                or not math.isclose(min(x for x, _ in points), 0.0, abs_tol=1e-12)
+                or not math.isclose(max(x for x, _ in points), 1.0, abs_tol=1e-12)
+            ):
+                raise ValueError("invalid normalized coordinates or original bounds")
+            return NormalizedGeometry(points, x_min, x_max)
+        except (IndexError, KeyError, OverflowError, TypeError, ValueError) as exc:
+            raise sqlite3.DatabaseError("invalid normalized geometry cache entry: {!r}".format(exc)) from exc
+
+    def put(self, dat_bytes: bytes, geometry: NormalizedGeometry) -> None:
+        encoded = json.dumps({
+            "points": geometry.points,
+            "original_x_min": geometry.original_x_min,
+            "original_x_max": geometry.original_x_max,
+        }, separators=(",", ":"), allow_nan=False)
+        self._connection.execute(
+            "INSERT OR REPLACE INTO normalized_geometry (cache_key, geometry_json) VALUES (?, ?)",
+            (self._cache_key(dat_bytes), encoded),
+        )
+        self._connection.commit()
+
+    def close(self) -> None:
+        self._connection.close()
+
+    def __enter__(self) -> "GeometryCache":
+        return self
+
+    def __exit__(self, _exc_type: object, _exc_value: object, _traceback: object) -> None:
+        self.close()
 
 
 class PolarCache:
@@ -348,6 +440,13 @@ def find_latest_stage_d_shortlist(script_dir: Path) -> Optional[Path]:
     """Find the latest completed Stage D shortlist."""
     return find_latest_completed_shortlist(
         script_dir, STAGE_D_SHORTLIST_NAME, STAGE_D_CHECKPOINT_NAME, STAGE_D_RANKING_NAME
+    )
+
+
+def find_latest_stage_e_shortlist(script_dir: Path) -> Optional[Path]:
+    """Find the latest completed Stage E shortlist."""
+    return find_latest_completed_shortlist(
+        script_dir, STAGE_E_SHORTLIST_NAME, STAGE_E_CHECKPOINT_NAME, STAGE_E_RANKING_NAME
     )
 
 
@@ -1490,8 +1589,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--limit", type=int, default=None, help="Evaluate only the first N airfoils")
     parser.add_argument("--workers", type=int, default=os.cpu_count() or 4, help="Parallel Reynolds task count")
     parser.add_argument("--timeout", type=float, default=60.0, help="Per-Re XFOIL timeout in seconds")
-    parser.add_argument("--stage", choices=("1", "2", "B", "C", "D", "E", "all", "both"), default="all",
-                        help="Run one stage, or all stages 1/B/C/D/E (both is an alias for all)")
+    parser.add_argument("--stage", choices=("1", "2", "B", "C", "D", "E", "F", "all", "both"), default="all",
+                        help="Run one stage, or all stages 1/B/C/D/E/F (both is an alias for all)")
     parser.add_argument("--stage1-re", type=int, default=50_000, help="Stage 1 Reynolds number (default: 50000)")
     parser.add_argument(
         "--keep-pct",
@@ -1523,12 +1622,16 @@ def parse_args() -> argparse.Namespace:
         default=50.0,
         help="Percentage of passing Stage E profiles retained (default: 50)",
     )
+    parser.add_argument("--tip-chord-mm", type=float, default=15.0,
+                        help="Stage F tip chord in mm (default: 15)")
+    parser.add_argument("--min-feature-mm", type=float, default=0.4,
+                        help="Stage F minimum thickness in mm (default: 0.4)")
     parser.add_argument("--shortlist", type=Path, default=None,
-                        help="Input shortlist for standalone Stage 2, B, C, D, or E")
+                        help="Input shortlist for standalone Stage 2, B, C, D, E, or F")
     parser.add_argument(
         "--no-resume",
         action="store_true",
-        help="Bypass the persistent polar cache and rerun XFOIL tasks",
+        help="Bypass all persistent cache reads and writes and rerun XFOIL tasks",
     )
     args = parser.parse_args()
 
@@ -1550,6 +1653,13 @@ def parse_args() -> argparse.Namespace:
         parser.error("--stage-d-keep-pct must be greater than 0 and at most 100")
     if not math.isfinite(args.stage_e_keep_pct) or not 0.0 < args.stage_e_keep_pct <= 100.0:
         parser.error("--stage-e-keep-pct must be greater than 0 and at most 100")
+    if not math.isfinite(args.tip_chord_mm) or args.tip_chord_mm <= 0.0:
+        parser.error("--tip-chord-mm must be finite and greater than 0")
+    if not math.isfinite(args.min_feature_mm) or args.min_feature_mm <= 0.0:
+        parser.error("--min-feature-mm must be finite and greater than 0")
+    ratio = args.min_feature_mm / args.tip_chord_mm
+    if not 0.0 < ratio < 1.0 or not 0.0 < 1.0 - ratio < 1.0:
+        parser.error("--min-feature-mm / --tip-chord-mm must produce two stations strictly inside the chord")
     return args
 
 
@@ -2371,6 +2481,219 @@ def run_stage_e_prefilter(
     ), flush=True)
 
 
+def normalize_geometry(dat_bytes: bytes) -> NormalizedGeometry:
+    """Parse one Selig outline and scale its x extent and y coordinates to unit chord."""
+    try:
+        text = dat_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise GeometryError("coordinate file is not UTF-8") from exc
+    points: List[Tuple[float, float]] = []
+    title_seen = False
+    section_break = False
+    for line_number, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            if points:
+                section_break = True
+            continue
+        fields = stripped.split()
+        try:
+            if len(fields) != 2:
+                raise ValueError("expected two coordinate values")
+            x, y = float(fields[0]), float(fields[1])
+        except ValueError as exc:
+            if not points and not title_seen:
+                try:
+                    float(fields[0])
+                except ValueError:
+                    title_seen = True
+                    continue
+            raise GeometryError("malformed coordinates at line {}".format(line_number)) from exc
+        if section_break:
+            raise GeometryError("multiple or interrupted coordinate sections at line {}".format(line_number))
+        if not math.isfinite(x) or not math.isfinite(y):
+            raise GeometryError("non-finite coordinates at line {}".format(line_number))
+        points.append((x, y))
+    if len(points) < 3:
+        raise GeometryError("fewer than three coordinate points")
+    x_min = min(x for x, _ in points)
+    x_max = max(x for x, _ in points)
+    span = x_max - x_min
+    if not math.isfinite(span) or span <= 0.0:
+        raise GeometryError("invalid or zero x-coordinate span")
+    normalized = [((x - x_min) / span, y / span) for x, y in points]
+    if any(not math.isfinite(x) or not math.isfinite(y) for x, y in normalized):
+        raise GeometryError("normalized coordinates are not finite")
+    return NormalizedGeometry(normalized, x_min, x_max)
+
+
+def thickness_at_station(points: Sequence[Tuple[float, float]], station: float) -> float:
+    """Intersect a closed piecewise-linear outline with a vertical station."""
+    edges = [(point, points[(index + 1) % len(points)]) for index, point in enumerate(points)
+             if point != points[(index + 1) % len(points)]]
+    intersections: List[Tuple[float, int]] = []
+    for index, ((x1, y1), (x2, y2)) in enumerate(edges):
+        if not min(x1, x2) <= station <= max(x1, x2):
+            continue
+        if x1 == x2:
+            if station == x1 and y1 != y2:
+                raise GeometryError("station overlaps a vertical outline segment")
+            continue
+        if station == x1:
+            y = y1
+        elif station == x2:
+            y = y2
+        else:
+            y = y1 + (station - x1) / (x2 - x1) * (y2 - y1)
+        if not math.isfinite(y):
+            raise GeometryError("non-finite station intersection")
+        duplicate = False
+        for previous, previous_index in intersections:
+            if abs(y - previous) > 16 * max(math.ulp(y), math.ulp(previous)):
+                continue
+            previous_edge = edges[previous_index]
+            adjacent = (index - previous_index) in (1, len(edges) - 1)
+            shared_vertex = any(
+                point[0] == station and point in previous_edge for point in ((x1, y1), (x2, y2))
+            )
+            if not adjacent or not shared_vertex:
+                raise GeometryError("coincident nonadjacent outline intersections")
+            duplicate = True
+            break
+        if not duplicate:
+            intersections.append((y, index))
+    if len(intersections) != 2:
+        raise GeometryError("expected two distinct intersections, found {}".format(len(intersections)))
+    thickness = max(y for y, _ in intersections) - min(y for y, _ in intersections)
+    if not math.isfinite(thickness):
+        raise GeometryError("non-finite station thickness")
+    return thickness
+
+
+def run_stage_f_filter(
+    members: Members,
+    shortlist_path: Path,
+    args: argparse.Namespace,
+    output_dir: Path,
+    cache: Optional[GeometryCache] = None,
+) -> None:
+    """Filter the Stage E shortlist by thickness, retaining its original order."""
+    if not shortlist_path.is_file():
+        raise FileNotFoundError("Stage F shortlist not found: {}".format(shortlist_path))
+    names = list(dict.fromkeys(
+        line.strip() for line in shortlist_path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ))
+    member_data: Dict[str, bytes] = {}
+    duplicate_members = set()
+    for name, data in members:
+        if name in member_data:
+            duplicate_members.add(name)
+        else:
+            member_data[name] = data
+    ratio = args.min_feature_mm / args.tip_chord_mm
+    stations = (("leading", ratio), ("trailing", 1.0 - ratio))
+    columns = (
+        "stage_e_order", "airfoil_name", "dat_filename", "original_x_min", "original_x_max",
+        "original_normalized", "tip_chord_mm", "min_feature_mm",
+        "leading_station_x", "leading_thickness_ratio", "leading_thickness_mm",
+        "trailing_station_x", "trailing_thickness_ratio", "trailing_thickness_mm",
+        "passed", "flags", "diagnostic",
+    )
+    results: List[Result] = []
+    with (output_dir / STAGE_F_CHECKPOINT_NAME).open("w", encoding="utf-8") as checkpoint:
+        for index, name in enumerate(names, 1):
+            flags: List[str] = []
+            diagnostics: List[str] = []
+            result: Result = {
+                "stage_e_order": index,
+                "airfoil_name": Path(name).stem,
+                "dat_filename": name,
+                "original_x_min": None,
+                "original_x_max": None,
+                "original_normalized": None,
+                "tip_chord_mm": args.tip_chord_mm,
+                "min_feature_mm": args.min_feature_mm,
+                "leading_station_x": ratio,
+                "leading_thickness_ratio": None,
+                "leading_thickness_mm": None,
+                "trailing_station_x": 1.0 - ratio,
+                "trailing_thickness_ratio": None,
+                "trailing_thickness_mm": None,
+                "passed": False,
+                "flags": flags,
+                "diagnostic": "",
+            }
+            if name in duplicate_members:
+                flags.append("AMBIGUOUS_ZIP_MEMBER")
+                diagnostics.append("multiple ZIP members have this name")
+            elif name not in member_data:
+                flags.append("MISSING_ZIP_MEMBER")
+                diagnostics.append("member not found in selected ZIP inputs")
+            else:
+                data = member_data[name]
+                try:
+                    geometry = cache.get(data) if cache is not None else None
+                    if geometry is None:
+                        geometry = normalize_geometry(data)
+                        if cache is not None:
+                            cache.put(data, geometry)
+                    result["original_x_min"] = geometry.original_x_min
+                    result["original_x_max"] = geometry.original_x_max
+                    result["original_normalized"] = (
+                        abs(geometry.original_x_min) <= 0.001
+                        and abs(geometry.original_x_max - 1.0) <= 0.001
+                    )
+                    for label, station in stations:
+                        try:
+                            thickness = thickness_at_station(geometry.points, station)
+                        except GeometryError as exc:
+                            flags.append("AMBIGUOUS_{}_INTERSECTION".format(label.upper()))
+                            diagnostics.append("{} station: {}".format(label, exc))
+                            continue
+                        thickness_mm = thickness * args.tip_chord_mm
+                        if not math.isfinite(thickness_mm):
+                            flags.append("INVALID_{}_THICKNESS".format(label.upper()))
+                            diagnostics.append("{} station thickness is not finite".format(label))
+                            continue
+                        result[label + "_thickness_ratio"] = thickness
+                        result[label + "_thickness_mm"] = thickness_mm
+                        if thickness < ratio and not math.isclose(thickness, ratio, rel_tol=1e-12):
+                            flags.append("THIN_{}".format(label.upper()))
+                            diagnostics.append("{} station below minimum thickness".format(label))
+                except GeometryError as exc:
+                    flags.append("GEOMETRY_ERROR")
+                    diagnostics.append(str(exc))
+            result["passed"] = not flags
+            result["diagnostic"] = "; ".join(diagnostics)
+            if flags:
+                report_issue(output_dir, "WARN: Stage F {}: {} ({})".format(
+                    name, ";".join(flags), result["diagnostic"]
+                ))
+            append_checkpoint(checkpoint, result)
+            results.append(result)
+            print("[Stage F] {} | {}/{} completed | {}".format(
+                name, index, len(names), "passed" if result["passed"] else "failed"
+            ), flush=True)
+
+    with (output_dir / STAGE_F_RESULTS_NAME).open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
+        writer.writeheader()
+        for result in results:
+            row = dict(result)
+            row["flags"] = ";".join(str(flag) for flag in result["flags"])
+            writer.writerow(row)
+    shortlist_output = output_dir / STAGE_F_SHORTLIST_NAME
+    temporary_shortlist = shortlist_output.with_suffix(".tmp")
+    with temporary_shortlist.open("w", encoding="utf-8", newline="\n") as handle:
+        for result in results:
+            if result["passed"]:
+                handle.write(str(result["dat_filename"]) + "\n")
+    temporary_shortlist.replace(shortlist_output)
+    print("[Stage F] Shortlisted {} passing airfoils | {}".format(
+        sum(bool(result["passed"]) for result in results), shortlist_output
+    ), flush=True)
+
+
 def run_stage2_ranking(
     members: Members,
     shortlist_path: Path,
@@ -2523,17 +2846,19 @@ def main() -> int:
         output_dir = create_run_output_dir(SCRIPT_DIR)
         LAST_RUN_OUTPUT_DIR = output_dir
         zip_path = SCRIPT_DIR / ZIP_NAME
-        xfoil_path = resolve_xfoil(SCRIPT_DIR)
+        xfoil_path = resolve_xfoil(SCRIPT_DIR) if args.stage != "F" else None
         if not zip_path.is_file():
             report_issue(output_dir, "ERROR: missing {}".format(zip_path))
             return 1
-        if xfoil_path is None:
+        if args.stage != "F" and xfoil_path is None:
             report_issue(output_dir, "ERROR: xfoil.exe was not found beside the script or on PATH")
             return 1
 
-        if args.stage in ("2", "B", "C", "D", "E"):
+        if args.stage in ("2", "B", "C", "D", "E", "F"):
             stage_name = "Stage 2" if args.stage == "2" else "Stage " + args.stage
-            if args.stage == "E":
+            if args.stage == "F":
+                latest = find_latest_stage_e_shortlist
+            elif args.stage == "E":
                 latest = find_latest_stage_d_shortlist
             elif args.stage == "D":
                 latest = find_latest_stage_c_shortlist
@@ -2543,7 +2868,8 @@ def main() -> int:
                 latest = find_latest_shortlist
             shortlist_path = args.shortlist or latest(SCRIPT_DIR)
             if shortlist_path is None:
-                predecessor = {"C": "Stage B", "D": "Stage C", "E": "Stage D"}.get(args.stage, "Stage 1")
+                predecessor = {"C": "Stage B", "D": "Stage C", "E": "Stage D",
+                               "F": "Stage E"}.get(args.stage, "Stage 1")
                 report_issue(
                     output_dir,
                     "ERROR: {} shortlist not found; run {} or pass --shortlist".format(
@@ -2565,7 +2891,7 @@ def main() -> int:
         members: List[Tuple[str, bytes]] = []
         with (output_dir / ERROR_LOG_NAME).open("w", encoding="utf-8") as log:
             # The ZIP limit is applied before a standalone shortlist is loaded.
-            if args.stage in ("2", "B", "C", "D", "E") and args.limit is not None:
+            if args.stage in ("2", "B", "C", "D", "E", "F") and args.limit is not None:
                 warning = (
                     "WARN: --stage {} with --limit={} limits ZIP members before shortlist filtering; "
                     "shortlisted airfoils beyond the first {} readable entries may be excluded."
@@ -2590,30 +2916,37 @@ def main() -> int:
                         log.write(warning + "\n")
                         log.flush()
 
-        cache_context = nullcontext(None) if args.no_resume else PolarCache(
-            SCRIPT_DIR / CACHE_DB_NAME, xfoil_path
-        )
-        with cache_context as cache:
-            # A combined run passes each newly written shortlist to the next stage.
-            combined = args.stage in ("all", "both")
-            if args.stage == "1" or combined:
-                run_stage1_prefilter(members, xfoil_path, args, output_dir, cache)
-            if args.stage == "2":
-                if not run_stage2_ranking(
-                    members, shortlist_path, zip_path, xfoil_path, args, output_dir, cache
-                ):
-                    return 1
-            if args.stage == "B" or combined:
-                run_stage_b_prefilter(members, shortlist_path, xfoil_path, args, output_dir, cache)
-            if args.stage == "C" or combined:
-                stage_c_input = shortlist_path if args.stage == "C" else output_dir / STAGE_B_SHORTLIST_NAME
-                run_stage_c_prefilter(members, stage_c_input, xfoil_path, args, output_dir, cache)
-            if args.stage == "D" or combined:
-                stage_d_input = shortlist_path if args.stage == "D" else output_dir / STAGE_C_SHORTLIST_NAME
-                run_stage_d_prefilter(members, stage_d_input, xfoil_path, args, output_dir, cache)
-            if args.stage == "E" or combined:
-                stage_e_input = shortlist_path if args.stage == "E" else output_dir / STAGE_D_SHORTLIST_NAME
-                run_stage_e_prefilter(members, stage_e_input, xfoil_path, args, output_dir, cache)
+        combined = args.stage in ("all", "both")
+        if args.stage != "F":
+            assert xfoil_path is not None
+            cache_context = nullcontext(None) if args.no_resume else PolarCache(
+                SCRIPT_DIR / CACHE_DB_NAME, xfoil_path
+            )
+            with cache_context as cache:
+                # A combined run passes each newly written shortlist to the next stage.
+                if args.stage == "1" or combined:
+                    run_stage1_prefilter(members, xfoil_path, args, output_dir, cache)
+                if args.stage == "2":
+                    if not run_stage2_ranking(
+                        members, shortlist_path, zip_path, xfoil_path, args, output_dir, cache
+                    ):
+                        return 1
+                if args.stage == "B" or combined:
+                    run_stage_b_prefilter(members, shortlist_path, xfoil_path, args, output_dir, cache)
+                if args.stage == "C" or combined:
+                    stage_c_input = shortlist_path if args.stage == "C" else output_dir / STAGE_B_SHORTLIST_NAME
+                    run_stage_c_prefilter(members, stage_c_input, xfoil_path, args, output_dir, cache)
+                if args.stage == "D" or combined:
+                    stage_d_input = shortlist_path if args.stage == "D" else output_dir / STAGE_C_SHORTLIST_NAME
+                    run_stage_d_prefilter(members, stage_d_input, xfoil_path, args, output_dir, cache)
+                if args.stage == "E" or combined:
+                    stage_e_input = shortlist_path if args.stage == "E" else output_dir / STAGE_D_SHORTLIST_NAME
+                    run_stage_e_prefilter(members, stage_e_input, xfoil_path, args, output_dir, cache)
+        if args.stage == "F" or combined:
+            stage_f_input = shortlist_path if args.stage == "F" else output_dir / STAGE_E_SHORTLIST_NAME
+            geometry_context = nullcontext(None) if args.no_resume else GeometryCache(SCRIPT_DIR / CACHE_DB_NAME)
+            with geometry_context as geometry_cache:
+                run_stage_f_filter(members, stage_f_input, args, output_dir, geometry_cache)
     except (OSError, ValueError, sqlite3.Error, zipfile.BadZipFile) as exc:
         try:
             report_issue(output_dir, "ERROR: {}".format(exc))

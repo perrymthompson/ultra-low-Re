@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -98,10 +99,11 @@ class MetricsTests(unittest.TestCase):
             xfoil = root / "xfoil.exe"
             xfoil.write_bytes(b"fake XFOIL")
             with zipfile.ZipFile(root / rank.ZIP_NAME, "w") as archive:
-                archive.writestr("a.dat", "geometry")
+                archive.writestr("a.dat", "1 0.1\n0 0.1\n0 -0.1\n1 -0.1\n")
             args = SimpleNamespace(stage="both", shortlist=None, limit=None, no_resume=False,
                                    stage1_re=50000, keep_pct=100.0, stage_b_keep_pct=50.0, stage_c_keep_pct=50.0,
-                                   stage_d_keep_pct=50.0, stage_e_keep_pct=50.0, timeout=1.0, workers=2)
+                                   stage_d_keep_pct=50.0, stage_e_keep_pct=50.0, timeout=1.0, workers=2,
+                                   tip_chord_mm=15.0, min_feature_mm=0.4)
             records = {0.0: (0.0, 1.0, 0.02), -3.0: (-3.0, 0.8, 0.02), 3.0: (3.0, 0.9, 0.02)}
             with patch.object(rank, "SCRIPT_DIR", root), patch.object(rank, "parse_args", return_value=args), \
                     patch.object(rank, "resolve_xfoil", return_value=xfoil), \
@@ -122,6 +124,8 @@ class MetricsTests(unittest.TestCase):
             self.assertEqual((second_run / rank.STAGE_D_SHORTLIST_NAME).read_text().splitlines(), ["a.dat"])
             self.assertEqual((first_run / rank.STAGE_E_SHORTLIST_NAME).read_text().splitlines(), ["a.dat"])
             self.assertEqual((second_run / rank.STAGE_E_SHORTLIST_NAME).read_text().splitlines(), ["a.dat"])
+            self.assertEqual((first_run / rank.STAGE_F_SHORTLIST_NAME).read_text().splitlines(), ["a.dat"])
+            self.assertEqual((second_run / rank.STAGE_F_SHORTLIST_NAME).read_text().splitlines(), ["a.dat"])
             self.assertFalse((first_run / rank.RANKING_NAME).exists())
             self.assertEqual(execute.call_count, 7)
 
@@ -461,6 +465,160 @@ class MainTests(unittest.TestCase):
         self.assertEqual((args.stage, args.stage_d_keep_pct, args.stage_e_keep_pct), ("E", 20.0, 35.0))
         with patch.object(sys, "argv", ["rank_aerofoil.py", "--stage", "both"]):
             self.assertEqual(rank.parse_args().stage, "both")
+
+    def test_stage_f_cli_dimensions(self):
+        with patch.object(sys, "argv", ["rank_aerofoil.py", "--stage", "F"]):
+            args = rank.parse_args()
+        self.assertEqual((args.stage, args.tip_chord_mm, args.min_feature_mm), ("F", 15.0, 0.4))
+        with patch.object(sys, "argv", [
+            "rank_aerofoil.py", "--stage", "F", "--tip-chord-mm", "10", "--min-feature-mm", "0.5",
+        ]):
+            args = rank.parse_args()
+        self.assertEqual((args.tip_chord_mm, args.min_feature_mm), (10.0, 0.5))
+        with tempfile.TemporaryDirectory() as directory:
+            for arguments in (
+                ["--tip-chord-mm", "0"], ["--tip-chord-mm", "nan"],
+                ["--min-feature-mm", "-1"], ["--min-feature-mm", "inf"],
+                ["--tip-chord-mm", "1", "--min-feature-mm", "1"],
+                ["--tip-chord-mm", "1", "--min-feature-mm", "2"],
+                ["--tip-chord-mm", "1", "--min-feature-mm", "1e-30"],
+            ):
+                with self.subTest(arguments=arguments), patch.object(rank, "SCRIPT_DIR", Path(directory)), \
+                        patch.object(sys, "argv", ["rank_aerofoil.py"] + arguments), \
+                        contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    rank.parse_args()
+
+    def test_stage_f_normalization_and_intersection_edge_cases(self):
+        data = b"Shifted\n# description\n4 0.04\n3 0.04\n2 0.04\n2 -0.04\n3 -0.04\n4 -0.04\n"
+        geometry = rank.normalize_geometry(data)
+        self.assertEqual((geometry.original_x_min, geometry.original_x_max), (2.0, 4.0))
+        self.assertEqual((min(x for x, _ in geometry.points), max(x for x, _ in geometry.points)), (0.0, 1.0))
+        self.assertAlmostEqual(rank.thickness_at_station(geometry.points, 0.5), 0.04)
+        diamond = [(1.0, 0.0), (0.5, 0.2), (0.0, 0.0), (0.5, -0.2), (1.0, 0.0)]
+        self.assertAlmostEqual(rank.thickness_at_station(diamond, 0.25), 0.2)
+        self.assertAlmostEqual(rank.thickness_at_station(diamond, 0.5), 0.4)
+        for data in (
+            b"title\n1 0\n0 bad\n0 -1\n",
+            b"1 bad\n0 1\n0 -1\n1 0\n",
+            b"title\n1 0\n0 nan\n0 -1\n",
+            b"title\n1 0\n1 1\n1 -1\n",
+            b"title\n1 0\n0 1\n\n0 -1\n1 0\n",
+        ):
+            with self.subTest(data=data), self.assertRaises(rank.GeometryError):
+                rank.normalize_geometry(data)
+        with self.assertRaises(rank.GeometryError):
+            rank.thickness_at_station([(0.0, 0.0), (0.1, 0.5), (0.0, 1.0)], 0.5)
+        with self.assertRaises(rank.GeometryError):
+            rank.thickness_at_station([(0.5, 0.0), (0.5, 1.0), (1.0, 0.0)], 0.5)
+        with self.assertRaises(rank.GeometryError):
+            rank.thickness_at_station(
+                [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0),
+                 (1.0, 1.0), (0.0, 2.0), (1.0, 2.0)], 0.5
+            )
+        with self.assertRaises(rank.GeometryError):
+            rank.thickness_at_station(
+                [(0.0, 0.0), (1.0, 1.0), (0.0, 1.0),
+                 (1.0, 0.0), (1.0, 2.0), (0.0, 2.0)], 0.5
+            )
+
+    def test_stage_f_filters_in_input_order_at_configured_threshold(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shortlist = root / "input.txt"
+            shortlist.write_text(
+                "b.dat\na.dat\nthin.dat\nbad.dat\nambiguous.dat\nmissing.dat\nduplicate.dat\nb.dat\n",
+                encoding="utf-8",
+            )
+            exact = b"Shifted\n4 0.04\n2 0.04\n2 -0.04\n4 -0.04\n"
+            thin = b"1 0.019\n0 0.019\n0 -0.019\n1 -0.019\n"
+            ambiguous = b"1 0.1\n0.04 0.1\n0.04 -0.1\n0 0\n1 -0.1\n"
+            members = [
+                ("a.dat", exact), ("thin.dat", thin), ("b.dat", exact), ("bad.dat", b"bad"),
+                ("ambiguous.dat", ambiguous), ("duplicate.dat", exact), ("duplicate.dat", thin),
+            ]
+            args = SimpleNamespace(tip_chord_mm=10.0, min_feature_mm=0.4)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rank.run_stage_f_filter(members, shortlist, args, root)
+            self.assertEqual((root / rank.STAGE_F_SHORTLIST_NAME).read_text().splitlines(), ["b.dat", "a.dat"])
+            with (root / rank.STAGE_F_RESULTS_NAME).open(newline="", encoding="utf-8") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual([row["dat_filename"] for row in rows],
+                             ["b.dat", "a.dat", "thin.dat", "bad.dat",
+                              "ambiguous.dat", "missing.dat", "duplicate.dat"])
+            self.assertEqual(rows[0]["original_normalized"], "False")
+            self.assertAlmostEqual(float(rows[0]["leading_station_x"]), 0.04)
+            self.assertAlmostEqual(float(rows[0]["trailing_station_x"]), 0.96)
+            self.assertAlmostEqual(float(rows[0]["leading_thickness_mm"]), 0.4)
+            self.assertAlmostEqual(float(rows[0]["trailing_thickness_mm"]), 0.4)
+            self.assertEqual(rows[0]["passed"], "True")
+            self.assertIn("THIN_LEADING", rows[2]["flags"])
+            self.assertIn("THIN_TRAILING", rows[2]["flags"])
+            self.assertEqual(rows[2]["original_normalized"], "True")
+            self.assertIn("GEOMETRY_ERROR", rows[3]["flags"])
+            self.assertIn("AMBIGUOUS_LEADING_INTERSECTION", rows[4]["flags"])
+            self.assertIn("MISSING_ZIP_MEMBER", rows[5]["flags"])
+            self.assertIn("AMBIGUOUS_ZIP_MEMBER", rows[6]["flags"])
+            self.assertEqual(len((root / rank.STAGE_F_CHECKPOINT_NAME).read_text().splitlines()), 7)
+            self.assertIn("missing.dat", (root / rank.ERROR_LOG_NAME).read_text())
+
+    def test_stage_f_cache_is_keyed_by_original_bytes_and_normalization_version(self):
+        data = b"1 0.1\n0 0.1\n0 -0.1\n1 -0.1\n"
+        with tempfile.TemporaryDirectory() as directory:
+            with rank.GeometryCache(Path(directory) / rank.CACHE_DB_NAME) as cache:
+                geometry = rank.normalize_geometry(data)
+                cache.put(data, geometry)
+                self.assertEqual(cache.get(data), geometry)
+                self.assertIsNone(cache.get(data + b"\n"))
+                with patch.object(rank, "GEOMETRY_CACHE_VERSION", rank.GEOMETRY_CACHE_VERSION + 1):
+                    self.assertIsNone(cache.get(data))
+
+    def test_standalone_stage_f_reuses_geometry_cache_without_xfoil_and_no_resume_bypasses_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            geometry = "1 0.1\n0 0.1\n0 -0.1\n1 -0.1\n"
+            with zipfile.ZipFile(root / rank.ZIP_NAME, "w") as archive:
+                archive.writestr("a.dat", geometry)
+                archive.writestr("b.dat", geometry)
+            for folder, name, stamp in (("old", "a.dat", 1), ("new", "b.dat", 2)):
+                source = root / rank.RUNS_DIR_NAME / folder
+                source.mkdir(parents=True)
+                shortlist = source / rank.STAGE_E_SHORTLIST_NAME
+                shortlist.write_text(name + "\n", encoding="utf-8")
+                os.utime(shortlist, (stamp, stamp))
+                (source / rank.STAGE_E_CHECKPOINT_NAME).write_text("", encoding="utf-8")
+                (source / rank.STAGE_E_RANKING_NAME).write_text("ranking\n", encoding="utf-8")
+            incomplete = root / rank.RUNS_DIR_NAME / "incomplete"
+            incomplete.mkdir()
+            (incomplete / rank.STAGE_E_SHORTLIST_NAME).write_text("a.dat\n", encoding="utf-8")
+            db = root / rank.CACHE_DB_NAME
+            with contextlib.closing(sqlite3.connect(db)) as connection, connection:
+                connection.execute("CREATE TABLE polar_cache (cache_key TEXT PRIMARY KEY, result_json TEXT NOT NULL)")
+                connection.execute("INSERT INTO polar_cache VALUES ('existing', 'unchanged')")
+            with patch.object(rank, "SCRIPT_DIR", root), \
+                    patch.object(sys, "argv", ["rank_aerofoil.py", "--stage", "F"]), \
+                    patch.object(rank, "resolve_xfoil", side_effect=AssertionError("XFOIL should not be resolved")), \
+                    patch.object(rank, "normalize_geometry", wraps=rank.normalize_geometry) as normalize, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(rank.main(), 0)
+                first = latest_run_dir(root)
+                self.assertEqual(rank.main(), 0)
+                second = latest_run_dir(root)
+                self.assertEqual(normalize.call_count, 1)
+            self.assertNotEqual(first, second)
+            self.assertEqual((second / rank.STAGE_F_SHORTLIST_NAME).read_text().splitlines(), ["b.dat"])
+            with contextlib.closing(sqlite3.connect(db)) as connection, connection:
+                self.assertEqual(connection.execute("SELECT COUNT(*) FROM normalized_geometry").fetchone()[0], 1)
+                self.assertEqual(connection.execute("SELECT * FROM polar_cache").fetchall(),
+                                 [("existing", "unchanged")])
+            with patch.object(rank, "SCRIPT_DIR", root), \
+                    patch.object(sys, "argv", ["rank_aerofoil.py", "--stage", "F", "--no-resume"]), \
+                    patch.object(rank, "GeometryCache", side_effect=AssertionError("cache should not open")), \
+                    patch.object(rank, "normalize_geometry", wraps=rank.normalize_geometry) as normalize, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(rank.main(), 0)
+                self.assertEqual(normalize.call_count, 1)
+            with contextlib.closing(sqlite3.connect(db)) as connection, connection:
+                self.assertEqual(connection.execute("SELECT COUNT(*) FROM normalized_geometry").fetchone()[0], 1)
 
     def test_argument_error_remains_visible_if_log_cannot_be_written(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1196,23 +1354,24 @@ class MainTests(unittest.TestCase):
                     self.assertNotIn("old log", log)
                     self.assertIn("before shortlist filtering", log)
 
-    def test_both_runs_stage1_through_e_and_standalone_b_accepts_custom_shortlist(self):
+    def test_both_runs_stage1_through_f_and_standalone_b_accepts_custom_shortlist(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             with zipfile.ZipFile(root / rank.ZIP_NAME, "w") as archive:
-                archive.writestr("a.dat", "a")
-                archive.writestr("b.dat", "b")
+                archive.writestr("a.dat", "a\n1 0.1\n0 0.1\n0 -0.1\n1 -0.1\n")
+                archive.writestr("b.dat", "b\n1 0.1\n0 0.1\n0 -0.1\n1 -0.1\n")
             (root / rank.CHECKPOINT_NAME).write_text("stale stage 2\n", encoding="utf-8")
             (root / rank.STAGE1_CHECKPOINT_NAME).write_text("stale stage 1\n", encoding="utf-8")
             args = SimpleNamespace(stage="both", shortlist=None, limit=None, no_resume=True,
                                    stage1_re=50000, keep_pct=50.0, stage_b_keep_pct=50.0, stage_c_keep_pct=50.0,
-                                   stage_d_keep_pct=50.0, stage_e_keep_pct=50.0, timeout=1.0, workers=3)
+                                   stage_d_keep_pct=50.0, stage_e_keep_pct=50.0, timeout=1.0, workers=3,
+                                   tip_chord_mm=15.0, min_feature_mm=0.4)
             calls = []
 
             def fake_polar(xfoil, temp_dir, reynolds, timeout):
                 name = (temp_dir / "foil.dat").read_bytes()
                 calls.append((name, reynolds))
-                if name == b"a":
+                if name.startswith(b"a\n"):
                     cl = 0.5
                 else:
                     cl = 1.0
@@ -1228,7 +1387,7 @@ class MainTests(unittest.TestCase):
             first_run = latest_run_dir(root)
             self.assertEqual((first_run / rank.STAGE1_SHORTLIST_NAME).read_text().splitlines(), ["b.dat"])
             self.assertEqual(len(calls), 12)
-            self.assertEqual(sum(name == b"a" for name, _ in calls), 1)
+            self.assertEqual(sum(name.startswith(b"a\n") for name, _ in calls), 1)
             checkpoint = [
                 json.loads(line)
                 for line in (first_run / rank.STAGE_B_CHECKPOINT_NAME).read_text().splitlines()
@@ -1240,6 +1399,7 @@ class MainTests(unittest.TestCase):
             self.assertEqual((first_run / rank.STAGE_C_SHORTLIST_NAME).read_text().splitlines(), ["b.dat"])
             self.assertEqual((first_run / rank.STAGE_D_SHORTLIST_NAME).read_text().splitlines(), ["b.dat"])
             self.assertEqual((first_run / rank.STAGE_E_SHORTLIST_NAME).read_text().splitlines(), ["b.dat"])
+            self.assertEqual((first_run / rank.STAGE_F_SHORTLIST_NAME).read_text().splitlines(), ["b.dat"])
 
             custom = root / "custom.txt"
             custom.write_text("a.dat\n", encoding="utf-8")

@@ -1,6 +1,6 @@
 # Aerofoil ranking
 
-Ranks Selig-format airfoils using Stage 1 followed by Stages B, C, D and E.
+Ranks Selig-format airfoils using Stage 1 followed by Stages B, C, D, E and F.
 The earlier Stage 2 ranking/export workflow remains available explicitly.
 
 ## Required runtime files
@@ -8,7 +8,7 @@ The earlier Stage 2 ranking/export workflow remains available explicitly.
 Keep these files together in this folder:
 
 - `rank_aerofoil.py` — the ranking program.
-- `xfoil.exe` — the XFOIL executable.
+- `xfoil.exe` — the XFOIL executable (not needed for standalone Stage F).
 - `coord_seligFmt.zip` — the airfoil coordinate archive; it was modified by
   adding a few more `.dat` files.
 
@@ -28,7 +28,7 @@ Run the tests:
 .\.venv\Scripts\python.exe -m unittest test_rank_aerofoil.py
 ```
 
-Run Stage 1 followed by Stages B, C, D and E. Stage 1 defaults to Re=50,000 and keeps 100%
+Run Stage 1 followed by Stages B, C, D, E and F. Stage 1 defaults to Re=50,000 and keeps 100%
 of profiles that produce an accepted polar with positive peak CL/CD. Stage B
 tests the Stage 1 shortlist at Re=10,000 through 70,000, ranks by the highest
 positive CL/CD from those runs, and keeps 50% by default. Stage C ranks the
@@ -36,14 +36,15 @@ Stage B shortlist by the sum of CL/CD across those seven Reynolds numbers,
 evaluated at each airfoil's single Stage B best angle, and keeps 50% by default.
 Stage D checks sensitivity at that Stage B optimum and keeps the best 50% of
 passing airfoils. Stage E ranks the Stage D shortlist by maximum CL and keeps
-the best 50% of passing airfoils:
+the best 50% of passing airfoils. Stage F retains all airfoils that pass its
+geometry checks:
 
 ```powershell
 .\.venv\Scripts\python.exe rank_aerofoil.py
 ```
 
 The default is `--stage all`; `--stage both` remains an alias for the same
-Stage 1 → B → C → D → E workflow.
+Stage 1 → B → C → D → E → F workflow.
 
 Use `--help` for the available options. `--stage1-re` and `--keep-pct` override
 the Stage 1 defaults; `--stage-b-keep-pct`, `--stage-c-keep-pct`,
@@ -75,6 +76,30 @@ angle, plus per-Re maxima and flags. Partial sweeps pass if at least one Re
 has a positive maximum CL. The selected count is the top 50% of passing
 airfoils, rounded up.
 
+Stage F checks the Stage E shortlist in its existing order, without ranking or
+applying a keep percentage. The default tip chord is 15.0 mm and the minimum
+feature thickness is 0.4 mm; override these with `--tip-chord-mm` and
+`--min-feature-mm`. Both must be finite and positive, and their ratio
+`min_feature_mm / tip_chord_mm` must produce two representable stations
+strictly between 0 and 1.
+
+For each coordinate outline, Stage F reports whether its original minimum and
+maximum x values were within 0.001 of 0 and 1, respectively. It shifts x by
+the original minimum and divides both x and y by the x span; it does not rotate
+the geometry or modify the source ZIP. At normalized x stations
+`min_feature_mm / tip_chord_mm` and `1 - min_feature_mm / tip_chord_mm`, it
+linearly interpolates the upper and lower intersections and compares their
+difference, scaled by the tip chord, against the minimum thickness. Both must
+be at least the minimum (allowing relative floating-point tolerance of
+`1e-12` at equality). Malformed or interrupted outlines, missing or ambiguous
+intersections, and missing ZIP members fail and are recorded with flags.
+The CSV calls the first and second stations `leading` and `trailing`; those
+positions reverse if the feature-to-chord ratio exceeds 0.5.
+
+This is only a two-station printability heuristic, not a full manufacturing
+check. X-extent normalization does not correct rotated geometry and may
+misrepresent rotated or multi-element profiles.
+
 ```powershell
 # Run only Stage B using the latest Stage 1 shortlist (or pass --shortlist).
 .\.venv\Scripts\python.exe rank_aerofoil.py --stage B
@@ -87,6 +112,9 @@ airfoils, rounded up.
 
 # Run only Stage E using the latest completed Stage D shortlist.
 .\.venv\Scripts\python.exe rank_aerofoil.py --stage E --stage-e-keep-pct 50
+
+# Run only Stage F using the latest completed Stage E shortlist.
+.\.venv\Scripts\python.exe rank_aerofoil.py --stage F --tip-chord-mm 15 --min-feature-mm 0.4
 
 # Run the legacy Stage 2 ranking and polar exports explicitly.
 .\.venv\Scripts\python.exe rank_aerofoil.py --stage 2
@@ -109,6 +137,9 @@ outputs, Stage D can use a Stage B checkpoint in the same folder; otherwise,
 rerun Stage C with the appropriate Stage B shortlist to preserve that metadata.
 Standalone Stage E uses the latest completed Stage D shortlist, or a path
 passed to `--shortlist`.
+Standalone Stage F similarly uses the latest completed Stage E shortlist or an
+explicit `--shortlist`; it does not run XFOIL. For standalone stages, `--limit`
+limits ZIP entries before shortlist filtering.
 
 The local `polar_cache.sqlite3` database reuses completed XFOIL polars across
 runs and stages when the airfoil bytes, XFOIL executable, Reynolds number, and
@@ -126,6 +157,10 @@ Stage E reuses the seven standard polars from SQLite, recomputing entries
 missing from the cache. Nonconvergent Re results are flagged and do not
 disqualify an airfoil that has another positive CL result. `--no-resume`
 also bypasses the cache for Stage E.
+Stage F stores normalized geometry in a separate table of the same SQLite
+database, keyed by the source bytes and normalization version; dimensions
+can change without renormalizing. `--no-resume` bypasses both reads and writes
+for the polar and geometry caches and does not erase the database.
 
 Stage B writes `stage_b_prefilter.csv`, `stage_b_checkpoint.jsonl`, and
 `stage_b_shortlist.txt` in the current run directory. SQLite stores the
@@ -140,6 +175,10 @@ only passing airfoils can enter the shortlist.
 Stage E writes `stage_e_prefilter.csv`, `stage_e_checkpoint.jsonl`, and
 `stage_e_shortlist.txt`; its per-Re and overall maxima are derived from the
 cached or newly computed standard polars.
+Stage F writes `stage_f_results.csv`, `stage_f_checkpoint.jsonl`, and
+`stage_f_shortlist.txt`. The results include every requested name, pass/fail
+flags, original bounds, stations, and available thicknesses. The shortlist
+contains only passing names, in Stage E order.
 
 ## Generated files
 
