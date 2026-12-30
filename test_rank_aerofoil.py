@@ -128,6 +128,16 @@ class MetricsTests(unittest.TestCase):
             self.assertEqual((second_run / rank.STAGE_F_SHORTLIST_NAME).read_text().splitlines(), ["a.dat"])
             self.assertFalse((first_run / rank.RANKING_NAME).exists())
             self.assertEqual(execute.call_count, 7)
+            with patch.object(rank, "SCRIPT_DIR", root), \
+                    patch.object(sys, "argv", ["rank_aerofoil.py", "--stage", "score"]), \
+                    patch.object(rank, "resolve_xfoil", side_effect=AssertionError("XFOIL not needed")), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(rank.main(), 0)
+            score_run = latest_run_dir(root)
+            self.assertEqual((score_run / rank.SCORE_SHORTLIST_NAME).read_text().splitlines(), ["a.dat"])
+            self.assertIn(str(second_run), (score_run / rank.ERROR_LOG_NAME).read_text(encoding="utf-8"))
+            with (score_run / rank.SCORE_RANKING_NAME).open(newline="", encoding="utf-8") as handle:
+                self.assertEqual(float(next(csv.DictReader(handle))["total_score"]), 0.0)
 
     def test_subprocess_cleanup_failure_is_in_diagnostic(self):
         class FakeProcess:
@@ -377,6 +387,217 @@ class ExportTests(unittest.TestCase):
                 error_log = (root / rank.ERROR_LOG_NAME).read_text(encoding="utf-8")
                 self.assertIn("missing_Re=[20000]", error_log)
                 self.assertIn("differs from ranking", error_log)
+
+
+class ScoreTests(unittest.TestCase):
+    def make_combined_run(self, root, name):
+        source = root / rank.RUNS_DIR_NAME / name
+        source.mkdir(parents=True)
+        for filename in (
+            rank.STAGE1_CHECKPOINT_NAME, rank.STAGE1_RANKING_NAME, rank.STAGE1_SHORTLIST_NAME,
+            rank.STAGE_B_CHECKPOINT_NAME, rank.STAGE_B_SHORTLIST_NAME,
+            rank.STAGE_C_CHECKPOINT_NAME, rank.STAGE_C_SHORTLIST_NAME,
+            rank.STAGE_D_CHECKPOINT_NAME, rank.STAGE_D_SHORTLIST_NAME,
+            rank.STAGE_E_CHECKPOINT_NAME, rank.STAGE_F_CHECKPOINT_NAME,
+        ):
+            (source / filename).write_text("", encoding="utf-8")
+        (source / rank.STAGE_E_SHORTLIST_NAME).write_text(
+            "a.dat\nb.dat\nc.dat\ntie.dat\nmissing.dat\ninvalid.dat\n", encoding="utf-8"
+        )
+        (source / rank.STAGE_F_SHORTLIST_NAME).write_text("a.dat\ntie.dat\n", encoding="utf-8")
+        with (source / rank.STAGE_F_RESULTS_NAME).open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["dat_filename", "passed", "flags", "diagnostic",
+                             "leading_thickness_mm", "trailing_thickness_mm"])
+            writer.writerow(["a.dat", "True", "", "", "0.5", "0.4"])
+            writer.writerow(["b.dat", "False", "THIN_TRAILING", "trailing station below minimum", "0.6", "0.1"])
+            writer.writerow(["c.dat", "False", "THIN_TRAILING", "trailing station below minimum", "0.7", "0.2"])
+            writer.writerow(["tie.dat", "True", "", "", "0.6", "0.4"])
+        for filename, field, status, values in (
+            (rank.STAGE_B_RANKING_NAME, "best_cl_cd", "eligible", [10, 20, 30, 20, 10, 10]),
+            (rank.STAGE_C_RANKING_NAME, "sum_cl_cd", None, [300, 200, 100, 200, 300, "nan"]),
+            (rank.STAGE_D_RANKING_NAME, "worst_drop_pct", "passed", [10, 20, 30, 20, 10, 10]),
+            (rank.STAGE_E_RANKING_NAME, "max_cl", "eligible", [1, 2, 3, 2, 1, 1]),
+        ):
+            with (source / filename).open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["dat_filename", field] + ([status] if status else []))
+                for foil, value in zip(
+                    ("a.dat", "b.dat", "c.dat", "tie.dat", "missing.dat", "invalid.dat"), values
+                ):
+                    if foil == "missing.dat" and field == "max_cl":
+                        continue
+                    writer.writerow([foil, value] + (["True"] if status else []))
+        return source
+
+    def test_scoring_latest_combined_run_weights_ties_and_exclusions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = self.make_combined_run(root, "completed")
+            incomplete = root / rank.RUNS_DIR_NAME / "newer-incomplete"
+            incomplete.mkdir()
+            (incomplete / rank.STAGE_F_SHORTLIST_NAME).write_text("wrong.dat\n", encoding="utf-8")
+            errors = io.StringIO()
+            with patch.object(rank, "SCRIPT_DIR", root), \
+                    patch.object(sys, "argv", ["rank_aerofoil.py", "--stage", "score"]), \
+                    patch.object(rank, "resolve_xfoil", side_effect=AssertionError("XFOIL not needed")), \
+                    contextlib.redirect_stderr(errors), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(rank.main(), 0)
+            output = latest_run_dir(root)
+            self.assertEqual(
+                (output / rank.SCORE_SHORTLIST_NAME).read_text().splitlines(),
+                ["c.dat", "b.dat", "tie.dat", "a.dat"],
+            )
+            with (output / rank.SCORE_RANKING_NAME).open(newline="", encoding="utf-8") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual([row["dat_filename"] for row in rows], ["c.dat", "b.dat", "tie.dat", "a.dat"])
+            self.assertEqual([row["stage_f_passed"] for row in rows], ["False", "False", "True", "True"])
+            self.assertEqual(rows[0]["stage_f_flags"], "THIN_TRAILING")
+            self.assertEqual(rows[0]["stage_f_diagnostic"], "trailing station below minimum")
+            self.assertEqual(rows[0]["stage_f_trailing_thickness_mm"], "0.2")
+            for row, expected in zip(rows, (0.7, 0.5, 0.5, 0.3)):
+                self.assertAlmostEqual(float(row["total_score"]), expected)
+            self.assertIn("missing.dat: Stage E has 0 matching rows", errors.getvalue())
+            self.assertIn("invalid.dat: Stage C sum_cl_cd is invalid", errors.getvalue())
+            self.assertIn(str(source), (output / rank.ERROR_LOG_NAME).read_text(encoding="utf-8"))
+            self.assertIn("missing.dat", (output / rank.ERROR_LOG_NAME).read_text(encoding="utf-8"))
+
+    def test_scoring_requires_combined_run_and_rejects_unsupported_options(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(rank, "SCRIPT_DIR", root), \
+                    patch.object(sys, "argv", ["rank_aerofoil.py", "--stage", "score"]), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(rank.main(), 1)
+            self.assertIn("no complete combined", (latest_run_dir(root) / rank.ERROR_LOG_NAME).read_text())
+            for options in (["--stage", "2"], ["--stage", "score", "--limit", "1"],
+                            ["--stage", "score", "--shortlist", "custom.txt"]):
+                with self.subTest(options=options), patch.object(rank, "SCRIPT_DIR", root), \
+                        patch.object(sys, "argv", ["rank_aerofoil.py"] + options), \
+                        contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    rank.parse_args()
+
+    def test_scoring_excludes_duplicate_and_ineligible_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = self.make_combined_run(root, "completed")
+            with (source / rank.STAGE_B_RANKING_NAME).open("a", encoding="utf-8", newline="") as handle:
+                csv.writer(handle).writerow(["a.dat", 10, "True"])
+            path = source / rank.STAGE_D_RANKING_NAME
+            with path.open(newline="", encoding="utf-8") as handle:
+                rows = list(csv.reader(handle))
+            for row in rows:
+                if row[0] == "c.dat":
+                    row[2] = "False"
+            with path.open("w", newline="", encoding="utf-8") as handle:
+                csv.writer(handle).writerows(rows)
+            output = root / "score"
+            output.mkdir()
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors), contextlib.redirect_stdout(io.StringIO()):
+                rank.run_score_stage(source, output)
+            self.assertIn("a.dat: Stage B has 2 matching rows", errors.getvalue())
+            self.assertIn("c.dat: Stage D passed is not True", errors.getvalue())
+            self.assertEqual((output / rank.SCORE_SHORTLIST_NAME).read_text().splitlines(), ["b.dat", "tie.dat"])
+
+    def test_scoring_retains_candidates_with_unknown_geometry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = self.make_combined_run(root, "completed")
+            path = source / rank.STAGE_F_RESULTS_NAME
+            with path.open(newline="", encoding="utf-8") as handle:
+                rows = list(csv.reader(handle))
+            rows = [row for row in rows if row[0] != "b.dat"]
+            rows[1][1] = "invalid"
+            with path.open("w", newline="", encoding="utf-8") as handle:
+                csv.writer(handle).writerows(rows)
+            output = root / "score"
+            output.mkdir()
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors), contextlib.redirect_stdout(io.StringIO()):
+                rank.run_score_stage(source, output)
+            with (output / rank.SCORE_RANKING_NAME).open(newline="", encoding="utf-8") as handle:
+                scored = {row["dat_filename"]: row for row in csv.DictReader(handle)}
+            self.assertEqual(scored["a.dat"]["stage_f_passed"], "unknown")
+            self.assertEqual(scored["b.dat"]["stage_f_passed"], "unknown")
+            self.assertIn("b.dat: Stage F has 0 matching rows", errors.getvalue())
+            self.assertIn("a.dat: invalid Stage F passed value", errors.getvalue())
+
+
+class PlotTests(unittest.TestCase):
+    def make_inputs(self, root):
+        source = root / "source"
+        source.mkdir()
+        with (source / rank.STAGE_F_RESULTS_NAME).open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["dat_filename", "tip_chord_mm"])
+            writer.writerows([["first.dat", "10"], ["second<script>.dat", "20"], ["missing.dat", "15"]])
+        score_dir = root / rank.RUNS_DIR_NAME / "score"
+        score_dir.mkdir(parents=True)
+        with (score_dir / rank.SCORE_RANKING_NAME).open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["rank", "dat_filename", "total_score", "stage_f_passed"])
+            writer.writerows([["1", "first.dat", "0.9", "False"],
+                              ["2", "second<script>.dat", "0.5", "True"]])
+        (score_dir / rank.SCORE_SHORTLIST_NAME).write_text("first.dat\nsecond<script>.dat\n", encoding="utf-8")
+        (score_dir / rank.ERROR_LOG_NAME).write_text("Scoring source: {}\n".format(source), encoding="utf-8")
+        first = b"first\n2 0\n1 0.1\n0 0\n1 -0.1\n2 0\n"
+        second = b"second\n1 0\n0.5 0.1\n0 0\n0.5 -0.1\n1 0\n"
+        with zipfile.ZipFile(root / rank.ZIP_NAME, "w") as archive:
+            archive.writestr("first.dat", first)
+            archive.writestr("second<script>.dat", second)
+        return score_dir, first, second
+
+    def test_plot_uses_latest_score_cache_and_stage_f_chords(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            score_dir, first, second = self.make_inputs(root)
+            with rank.GeometryCache(root / rank.CACHE_DB_NAME) as cache:
+                cache.put(first, rank.normalize_geometry(first))
+            with patch.object(rank, "SCRIPT_DIR", root), \
+                    patch.object(sys, "argv", ["rank_aerofoil.py", "--stage", "plot"]), \
+                    patch.object(rank, "resolve_xfoil", side_effect=AssertionError("XFOIL not needed")), \
+                    patch.object(rank, "normalize_geometry", wraps=rank.normalize_geometry) as normalize, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(rank.main(), 0)
+            self.assertEqual(normalize.call_count, 1)
+            self.assertEqual(normalize.call_args.args[0], second)
+            output = latest_run_dir(root)
+            page = (output / rank.PLOT_NAME).read_text(encoding="utf-8")
+            self.assertIn(str((score_dir / rank.SCORE_RANKING_NAME).resolve()), page)
+            self.assertIn('points="10,-0 5,-0.5 0,-0 5,0.5 10,-0"', page)
+            self.assertIn('points="20,-0 10,-2 0,-0 10,2 20,-0"', page)
+            self.assertIn('data-target="foil-0" checked', page)
+            self.assertIn('data-target="foil-1"', page)
+            self.assertIn('id="foil-1" class="foil"', page)
+            self.assertIn('second&lt;script&gt;.dat', page)
+            self.assertIn("toggleAttribute('hidden', !box.checked)", page)
+            self.assertIn("Stage F False", page)
+
+    def test_plot_reports_missing_geometry_without_hiding_score_entry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            score_dir, _, _ = self.make_inputs(root)
+            with (score_dir / rank.SCORE_RANKING_NAME).open("a", newline="", encoding="utf-8") as handle:
+                csv.writer(handle).writerow(["3", "missing.dat", "0.1", "unknown"])
+            output = root / "plot"
+            output.mkdir()
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors), contextlib.redirect_stdout(io.StringIO()):
+                self.assertFalse(rank.run_plot_stage(
+                    score_dir / rank.SCORE_RANKING_NAME, root / rank.ZIP_NAME, output, None
+                ))
+            self.assertIn("cannot plot missing.dat: ZIP has 0 matching members", errors.getvalue())
+            page = (output / rank.PLOT_NAME).read_text(encoding="utf-8")
+            self.assertIn("missing.dat", page)
+            self.assertIn('type="checkbox" disabled', page)
+
+    def test_plot_requires_score_run(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(rank, "SCRIPT_DIR", Path(directory)), \
+                patch.object(sys, "argv", ["rank_aerofoil.py", "--stage", "plot"]), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(rank.main(), 1)
 
 
 class MainTests(unittest.TestCase):
@@ -1348,7 +1569,7 @@ class MainTests(unittest.TestCase):
             self.assertEqual((run_dir / rank.STAGE1_SHORTLIST_NAME).read_text().splitlines(), ["a.dat"])
             self.assertEqual((root / rank.CHECKPOINT_NAME).read_text(), "preserve stage 2")
             self.assertNotIn("old log", (run_dir / rank.ERROR_LOG_NAME).read_text())
-            args.stage = "2"
+            args.stage = "B"
             args.shortlist = root / "missing.txt"
             errors = io.StringIO()
             with patch.object(rank, "SCRIPT_DIR", root), patch.object(rank, "parse_args", return_value=args), \
@@ -1391,7 +1612,7 @@ class MainTests(unittest.TestCase):
                 self.assertIn("bad.dat", log)
                 self.assertIn("corrupt member", log)
 
-    def test_stage2_limit_warns_in_stderr_and_append_log(self):
+    def test_stage_b_limit_warns_in_stderr_and_append_log(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             with zipfile.ZipFile(root / rank.ZIP_NAME, "w") as archive:
@@ -1399,7 +1620,7 @@ class MainTests(unittest.TestCase):
                 archive.writestr("shortlisted.dat", "two")
             (root / rank.STAGE1_SHORTLIST_NAME).write_text("shortlisted.dat\n", encoding="utf-8")
             (root / "xfoil.exe").write_bytes(b"fake XFOIL")
-            args = SimpleNamespace(stage="2", shortlist=None, limit=1, no_resume=False,
+            args = SimpleNamespace(stage="B", shortlist=None, limit=1, no_resume=False,
                                    stage1_re=50000, keep_pct=10.0, timeout=1.0, workers=2)
             for no_resume in (False, True):
                 with self.subTest(no_resume=no_resume):
@@ -1408,10 +1629,10 @@ class MainTests(unittest.TestCase):
                     errors = io.StringIO()
                     with patch.object(rank, "SCRIPT_DIR", root), patch.object(rank, "parse_args", return_value=args), \
                             patch.object(rank, "resolve_xfoil", return_value=root / "xfoil.exe"), \
-                            patch.object(rank, "run_stage2_ranking", return_value=True) as stage2, \
+                            patch.object(rank, "run_stage_b_prefilter") as stage_b, \
                             contextlib.redirect_stderr(errors):
                         self.assertEqual(rank.main(), 0)
-                    self.assertEqual(stage2.call_args.args[0], [("first.dat", b"one")])
+                    self.assertEqual(stage_b.call_args.args[0], [("first.dat", b"one")])
                     self.assertIn("before shortlist filtering", errors.getvalue())
                     self.assertIn("first 1", errors.getvalue())
                     log = (latest_run_dir(root) / rank.ERROR_LOG_NAME).read_text(encoding="utf-8")
@@ -1481,7 +1702,7 @@ class MainTests(unittest.TestCase):
             with (second_run / rank.STAGE_B_RANKING_NAME).open(newline="", encoding="utf-8") as handle:
                 self.assertEqual([row["dat_filename"] for row in csv.DictReader(handle)], ["a.dat"])
 
-    def test_stage2_no_resume_preserves_stage1_checkpoint(self):
+    def test_stage_b_no_resume_preserves_stage1_checkpoint(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             with zipfile.ZipFile(root / rank.ZIP_NAME, "w") as archive:
@@ -1489,23 +1710,23 @@ class MainTests(unittest.TestCase):
             (root / rank.STAGE1_CHECKPOINT_NAME).write_text("stage 1 state", encoding="utf-8")
             (root / rank.STAGE1_SHORTLIST_NAME).write_text("a.dat\n", encoding="utf-8")
             (root / rank.CHECKPOINT_NAME).write_text("stale", encoding="utf-8")
-            args = SimpleNamespace(stage="2", shortlist=None, limit=None, no_resume=True,
-                                   stage1_re=50000, keep_pct=10.0, timeout=1.0, workers=2)
+            args = SimpleNamespace(stage="B", shortlist=None, limit=None, no_resume=True,
+                                   stage1_re=50000, keep_pct=10.0, stage_b_keep_pct=50.0,
+                                   timeout=1.0, workers=2)
             with patch.object(rank, "SCRIPT_DIR", root), patch.object(rank, "parse_args", return_value=args), \
                     patch.object(rank, "resolve_xfoil", return_value=root / "xfoil.exe"), \
-                    patch.object(rank, "RE_VALUES", (10000,)), \
+                    patch.object(rank, "STAGE_B_RE_VALUES", (10000,)), \
                     patch.object(rank, "execute_polar", return_value=({0.0: (0.0, 1.0, 0.01)}, [], "")), \
-                    patch.object(rank, "export_top_polars", return_value=True), \
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(rank.main(), 0)
             run_dir = latest_run_dir(root)
             self.assertEqual((root / rank.STAGE1_CHECKPOINT_NAME).read_text(), "stage 1 state")
-            self.assertEqual(json.loads((run_dir / rank.CHECKPOINT_NAME).read_text())["dat_filename"], "a.dat")
+            self.assertEqual(json.loads((run_dir / rank.STAGE_B_CHECKPOINT_NAME).read_text())["dat_filename"], "a.dat")
 
     def test_main_logs_startup_and_archive_errors(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            args = SimpleNamespace(stage="2", shortlist=None, limit=None, no_resume=True,
+            args = SimpleNamespace(stage="B", shortlist=None, limit=None, no_resume=True,
                                    stage1_re=50000, keep_pct=15.0, timeout=15.0, workers=1)
             log_path = root / rank.ERROR_LOG_NAME
             log_path.write_text("existing log\n", encoding="utf-8")
@@ -1523,7 +1744,7 @@ class MainTests(unittest.TestCase):
                 self.assertIn("xfoil.exe was not found", (latest_run_dir(root) / rank.ERROR_LOG_NAME).read_text())
                 self.assertEqual(rank.main(), 1)
                 log = (latest_run_dir(root) / rank.ERROR_LOG_NAME).read_text(encoding="utf-8")
-                self.assertIn("Stage 2 shortlist not found", log)
+                self.assertIn("Stage B shortlist not found", log)
                 self.assertNotIn("existing log", log)
                 (root / rank.STAGE1_SHORTLIST_NAME).write_text("", encoding="utf-8")
                 (root / rank.ZIP_NAME).write_text("not a ZIP", encoding="utf-8")
@@ -1542,7 +1763,7 @@ class MainTests(unittest.TestCase):
             (root / rank.STAGE1_SHORTLIST_NAME).write_text("foil.dat\n", encoding="utf-8")
             (root / rank.CACHE_DB_NAME).write_bytes(b"not a SQLite database")
             proc = subprocess.run(
-                [sys.executable, str(script), "--stage", "2"], cwd=root,
+                [sys.executable, str(script), "--stage", "B"], cwd=root,
                 capture_output=True, text=True, timeout=30,
             )
             self.assertNotEqual(proc.returncode, 0)

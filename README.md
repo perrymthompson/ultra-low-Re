@@ -1,7 +1,7 @@
 # Aerofoil ranking
 
-Ranks Selig-format airfoils using Stage 1 followed by Stages B, C, D, E and F.
-The earlier Stage 2 ranking/export workflow remains available explicitly.
+Ranks Selig-format airfoils using Stage 1 followed by Stages B, C, D, E and F,
+with independent scoring and geometry plotting stages.
 
 ## Required runtime files
 
@@ -128,15 +128,57 @@ misrepresent rotated or multi-element profiles.
 # Run only Stage F using the latest completed Stage E shortlist.
 .\.venv\Scripts\python.exe rank_aerofoil.py --stage F --tip-chord-mm 15 --min-feature-mm 0.4
 
-# Run the legacy Stage 2 ranking and polar exports explicitly.
-.\.venv\Scripts\python.exe rank_aerofoil.py --stage 2
+# Score the Stage E shortlist from the latest complete combined run.
+.\.venv\Scripts\python.exe rank_aerofoil.py --stage score
+
+# Plot geometries from the most recent complete score run.
+.\.venv\Scripts\python.exe rank_aerofoil.py --stage plot
 ```
+
+Scoring is separate from the combined run and needs neither XFOIL, the ZIP,
+nor the cache. It reads the Stage E shortlist and the same run's Stage B, C,
+D, E and F CSVs. It min-max normalizes each metric across valid Stage E candidates
+and combines Stage B peak CL/CD (60%), Stage C fixed-angle CL/CD sum (20%),
+Stage D worst percentage drop (10%, smaller is better), and Stage E maximum CL
+(10%). A constant metric contributes zero, and ties retain Stage E shortlist order.
+The ranked CSV includes the Stage F pass/fail status, flags, diagnostic and
+measured thicknesses. Stage F does not affect the score or exclude candidates;
+the score shortlist therefore includes both passing and failing geometries and
+is not a list of profiles confirmed printable.
+This differs from the former Stage 2 score: Stage C's sum uses one fixed
+angle, rather than a separate peak at each Reynolds number, and the metrics
+use the Stage B-E results rather than 10k-110k sweeps.
+
+Candidates with missing, duplicated, invalid, or ineligible metric rows are
+excluded with a warning naming the airfoil and reason. Stage C's documented
+zero contribution for a missing angle remains a valid metric. Missing,
+duplicate, or invalid Stage F results are reported as `unknown` with a warning;
+the candidate remains in the ranking. The new run
+contains `score_rankings.csv`, `score_shortlist.txt` in score order, and a
+log identifying the source run and any exclusions. The most recent complete
+combined run is selected by its Stage F shortlist's modification time.
+`--stage 2` and its top-ten polar exports are no longer available;
+`--stage score` does not accept `--shortlist` or `--limit`.
+
+The optional `--stage plot` writes `score_geometries.html` in a new run
+directory. Open it locally to toggle scored airfoils on the same plot; only
+the first available geometry is initially visible. The page identifies the
+exact score CSV and its SHA-256 digest, and shows each profile's score and
+Stage F pass/fail status. Geometry is normalized as in Stage F and scaled by
+the corresponding Stage F tip chord, in millimetres. It uses the geometry cache
+when available and otherwise normalizes coordinates from the ZIP; no XFOIL
+or internet connection is needed. The ZIP is required even for cached
+geometries because its bytes identify cache entries. Existing runs did not
+save source geometry hashes, so changes to the ZIP since screening cannot be
+verified; use the original ZIP to reproduce the screened geometry.
+Missing or invalid geometries remain listed but disabled, with warnings, and
+cause a nonzero exit status. `--stage plot` does not accept `--shortlist` or
+`--limit`; `--no-resume` bypasses the geometry cache.
 
 ## Run outputs and cache
 
-Every invocation writes its logs, checkpoints, rankings, shortlist, and polar
-exports to a unique timestamped directory under `runs/`. Standalone Stage B
-and Stage 2 runs use the latest generated Stage 1 shortlist; pass
+Every invocation writes its outputs to a unique timestamped directory under
+`runs/`. Standalone Stage B runs use the latest generated Stage 1 shortlist; pass
 `--shortlist <path>` to select a different one. Standalone Stage C uses the
 latest completed Stage B shortlist, or a path passed to `--shortlist`. The
 corresponding `stage_b_checkpoint.jsonl` must be beside that shortlist because

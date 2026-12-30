@@ -29,12 +29,11 @@ CL and keeps the best 50% by default, allowing partial Reynolds sweeps.
 Stage F checks the Stage E shortlist's thickness at two chordwise stations.
 It retains every passing airfoil in Stage E order, without ranking or XFOIL.
 
-Stage 2 runs 11 Reynolds sweeps (10,000 through 110,000) for that shortlist.
-Its score combines 60% peak CL/CD, 20% summed per-Re peak CL/CD at 10k-70k,
-10% sensitivity at plus/minus 3 degrees, and 10% peak CL. Metrics are min-max
-normalized among eligible profiles; a smaller sensitivity drop is better.
-Eligibility requires a positive peak and every 10k-70k sweep; 80k-110k sweeps
-may be missing.
+The independent scoring stage ranks the Stage E shortlist using Stage B peak
+CL/CD (60%), Stage C fixed-angle CL/CD sum (20%), Stage D worst sensitivity
+drop (10%), and Stage E peak CL (10%). Metrics are min-max normalized among
+valid candidates; a smaller sensitivity drop is better. Stage F geometry results
+are reported alongside the scores without filtering or changing them.
 XFOIL runs as a separate process for each airfoil/Re task. Threads dispatch
 those processes, and each task uses its own temporary directory.
 
@@ -47,15 +46,16 @@ Inputs
 
 Options and resume behavior
 ---------------------------
---stage chooses 1, 2, B, C, D, E, F, or all (default). --stage all runs Stage 1,
-B, C, D, E, and F; --stage both is an alias for all. Stage 2 remains available
-with --stage 2. --stage1-re changes the
+--stage chooses 1, B, C, D, E, F, score, plot, or all (default). --stage all runs Stage 1,
+B, C, D, E, and F; --stage both is an alias for all. --stage score scores the
+latest complete combined run without XFOIL. --stage plot creates an interactive
+HTML geometry overlay from the latest complete score output. --stage1-re changes the
 screening Re (default 50,000), --keep-pct changes the Stage 1 passing-profile
 percentage (default 50), and --stage-b-keep-pct changes Stage B's percentage
 (default 50); --stage-c-keep-pct independently changes Stage C's percentage
 (default 50), and --stage-d-keep-pct and --stage-e-keep-pct change the
 respective Stage D and E percentages (default 50 each).
-Standalone Stage 2 or B uses the latest Stage 1 shortlist; C, D, and E use the
+Standalone Stage B uses the latest Stage 1 shortlist; C, D, and E use the
 latest completed shortlist and accompanying checkpoint from the prior stage.
 Standalone F uses the latest completed Stage E shortlist, without needing XFOIL.
 --tip-chord-mm and --min-feature-mm set its dimensions (defaults 15 and 0.4 mm).
@@ -71,8 +71,6 @@ SQLite cache reuses completed polar results when the airfoil bytes, XFOIL binary
 Reynolds number, and command protocol match. Normalized geometry is cached
 separately by original coordinate bytes and normalization version. Timeouts and
 process crashes are not cached. --no-resume bypasses all cache reads and writes.
-Stage 2-only
-runs use the latest Stage 1 shortlist, or an explicit --shortlist.
 
 CLI usage
 ---------
@@ -83,7 +81,8 @@ CLI usage
   python rank_aerofoil.py --stage D --stage-d-keep-pct 50
   python rank_aerofoil.py --stage E --stage-e-keep-pct 50
   python rank_aerofoil.py --stage F --tip-chord-mm 15 --min-feature-mm 0.4
-  python rank_aerofoil.py --stage 2 --shortlist runs/<run-id>/stage1_shortlist.txt
+  python rank_aerofoil.py --stage score
+  python rank_aerofoil.py --stage plot
   python rank_aerofoil.py --stage all --timeout 60 --no-resume
 
 Outputs
@@ -98,8 +97,7 @@ Older checkpoint entries with legacy names are still accepted, without
 rewriting the existing file.
 Changing Stage 1 Re, airfoil bytes, XFOIL executable, or command protocol
 produces a distinct cache entry. The cache and run outputs are local and should
-not be committed. A Stage 2-only run uses the most recent Stage 1 shortlist
-unless one is supplied. Stages B and C use the same cache for their seven
+not be committed. Stages B and C use the same cache for their seven
 Reynolds polars; their per-run CSV/checkpoints contain derived CL/CD metrics.
 Stage C retries missing cached polars and records missing points as zero.
 Stage D reuses the optimum-Re polar, caching any expanded/retried polar under
@@ -108,8 +106,8 @@ Stage E reuses the seven standard polars, rerunning any missing cache entries.
 Stage F normalizes x to 0-1 and scales y by the same span, then interpolates
 thickness at min_feature_mm/tip_chord_mm and its complement. Missing or
 ambiguous intersections fail. This two-station test is a printability heuristic.
-Top-ten polar exports are written into the current run's output directory by
-Stage 2 and can reuse the SQLite cache.
+The scoring stage writes ranked CSV and shortlist files in a new run directory.
+The plot stage writes an HTML overlay in another run directory.
 """
 
 # Future annotations keep result and mapping type hints independent of the
@@ -122,6 +120,8 @@ import argparse
 import concurrent.futures
 import csv
 import hashlib
+import html
+import io
 import json
 import math
 import os
@@ -168,6 +168,9 @@ STAGE_F_CHECKPOINT_NAME = "stage_f_checkpoint.jsonl"
 STAGE_F_RESULTS_NAME = "stage_f_results.csv"
 STAGE_F_SHORTLIST_NAME = "stage_f_shortlist.txt"
 RANKING_NAME = "airfoil_rankings.csv"
+SCORE_RANKING_NAME = "score_rankings.csv"
+SCORE_SHORTLIST_NAME = "score_shortlist.txt"
+PLOT_NAME = "score_geometries.html"
 ERROR_LOG_NAME = "run_errors.log"
 CACHE_DB_NAME = "polar_cache.sqlite3"
 RUNS_DIR_NAME = "runs"
@@ -1591,8 +1594,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--limit", type=int, default=None, help="Evaluate only the first N airfoils")
     parser.add_argument("--workers", type=int, default=os.cpu_count() or 4, help="Parallel Reynolds task count")
     parser.add_argument("--timeout", type=float, default=60.0, help="Per-Re XFOIL timeout in seconds")
-    parser.add_argument("--stage", choices=("1", "2", "B", "C", "D", "E", "F", "all", "both"), default="all",
-                        help="Run one stage, or all stages 1/B/C/D/E/F (both is an alias for all)")
+    parser.add_argument("--stage", choices=("1", "B", "C", "D", "E", "F", "score", "plot", "all", "both"), default="all",
+                        help="Run one stage, score or plot the latest results, or run all stages 1/B/C/D/E/F "
+                             "(both is an alias for all)")
     parser.add_argument("--stage1-re", type=int, default=50_000, help="Stage 1 Reynolds number (default: 50000)")
     parser.add_argument(
         "--keep-pct",
@@ -1629,7 +1633,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--min-feature-mm", type=float, default=0.4,
                         help="Stage F minimum thickness in mm (default: 0.4)")
     parser.add_argument("--shortlist", type=Path, default=None,
-                        help="Input shortlist for standalone Stage 2, B, C, D, E, or F")
+                        help="Input shortlist for standalone Stage B, C, D, E, or F")
     parser.add_argument(
         "--no-resume",
         action="store_true",
@@ -1637,6 +1641,10 @@ def parse_args() -> argparse.Namespace:
     )
     args = parser.parse_args()
 
+    if args.stage in ("score", "plot") and (args.shortlist is not None or args.limit is not None):
+        parser.error("--stage {} selects the latest complete run; --shortlist and --limit are not supported".format(
+            args.stage
+        ))
     if args.limit is not None:
         args.limit = max(0, args.limit)
     if args.workers < 1:
@@ -2705,6 +2713,290 @@ def run_stage_f_filter(
     ), flush=True)
 
 
+def find_latest_complete_run(script_dir: Path) -> Optional[Path]:
+    """Find the most recently completed combined screening run."""
+    required = (
+        STAGE1_CHECKPOINT_NAME, STAGE1_RANKING_NAME, STAGE1_SHORTLIST_NAME,
+        STAGE_B_CHECKPOINT_NAME, STAGE_B_RANKING_NAME, STAGE_B_SHORTLIST_NAME,
+        STAGE_C_CHECKPOINT_NAME, STAGE_C_RANKING_NAME, STAGE_C_SHORTLIST_NAME,
+        STAGE_D_CHECKPOINT_NAME, STAGE_D_RANKING_NAME, STAGE_D_SHORTLIST_NAME,
+        STAGE_E_CHECKPOINT_NAME, STAGE_E_RANKING_NAME, STAGE_E_SHORTLIST_NAME,
+        STAGE_F_CHECKPOINT_NAME, STAGE_F_RESULTS_NAME, STAGE_F_SHORTLIST_NAME,
+    )
+    runs_dir = script_dir / RUNS_DIR_NAME
+    if not runs_dir.is_dir():
+        return None
+    candidates = (
+        path for path in runs_dir.iterdir()
+        if path.is_dir() and all((path / name).is_file() for name in required)
+    )
+    return max(candidates, key=lambda path: (path / STAGE_F_SHORTLIST_NAME).stat().st_mtime_ns, default=None)
+
+
+def run_score_stage(source_dir: Path, output_dir: Path) -> None:
+    """Score Stage E candidates and report their Stage F geometry results."""
+    stages = (
+        ("B", STAGE_B_RANKING_NAME, "best_cl_cd", "eligible"),
+        ("C", STAGE_C_RANKING_NAME, "sum_cl_cd", None),
+        ("D", STAGE_D_RANKING_NAME, "worst_drop_pct", "passed"),
+        ("E", STAGE_E_RANKING_NAME, "max_cl", "eligible"),
+    )
+    rows_by_stage: Dict[str, Dict[str, List[Dict[str, str]]]] = {}
+    stage_files = [(stage, filename) for stage, filename, _, _ in stages]
+    stage_files.append(("F", STAGE_F_RESULTS_NAME))
+    for stage, filename in stage_files:
+        rows: Dict[str, List[Dict[str, str]]] = {}
+        with (source_dir / filename).open(newline="", encoding="utf-8") as handle:
+            for row in csv.DictReader(handle):
+                name = row.get("dat_filename")
+                if name:
+                    rows.setdefault(name, []).append(row)
+        rows_by_stage[stage] = rows
+
+    metrics: List[Tuple[str, List[float]]] = []
+    for name in read_ordered_shortlist(source_dir / STAGE_E_SHORTLIST_NAME):
+        values: List[float] = []
+        problems: List[str] = []
+        for stage, _, field, status_field in stages:
+            rows = rows_by_stage[stage].get(name, [])
+            if len(rows) != 1:
+                problems.append("Stage {} has {} matching rows".format(stage, len(rows)))
+                continue
+            row = rows[0]
+            if status_field and row.get(status_field) != "True":
+                problems.append("Stage {} {} is not True".format(stage, status_field))
+                continue
+            raw = row.get(field)
+            try:
+                value = float(raw) if raw is not None else math.nan
+            except (TypeError, ValueError, OverflowError):
+                value = math.nan
+            if not math.isfinite(value) or (stage in ("B", "E") and value <= 0):
+                problems.append("Stage {} {} is invalid: {!r}".format(stage, field, raw))
+                continue
+            values.append(value)
+        if problems:
+            report_issue(output_dir, "WARN: scoring excluded {}: {}".format(name, "; ".join(problems)))
+        else:
+            metrics.append((name, values))
+
+    spans = []
+    for index in range(len(stages)):
+        values = [values[index] for _, values in metrics]
+        low = min(values) if values else 0.0
+        high = max(values) if values else 0.0
+        if not math.isfinite(high - low):
+            raise ValueError("Stage {} metric range is too large to normalize".format(stages[index][0]))
+        spans.append((low, high))
+
+    ranked = []
+    for name, values in metrics:
+        normalized = []
+        for index, value in enumerate(values):
+            low, high = spans[index]
+            span = high - low
+            normalized.append(
+                0.0 if span <= 1e-15 else
+                (high - value) / span if index == 2 else (value - low) / span
+            )
+        total = sum(weight * value for weight, value in zip((0.6, 0.2, 0.1, 0.1), normalized))
+        ranked.append((name, values, normalized, total))
+    ranked.sort(key=lambda item: item[3], reverse=True)
+
+    columns = (
+        "rank", "airfoil_name", "dat_filename", "total_score",
+        "best_cl_cd", "sum_cl_cd", "worst_drop_pct", "max_cl",
+        "norm_best_cl_cd", "norm_sum_cl_cd", "norm_sensitivity", "norm_max_cl",
+        "stage_f_passed", "stage_f_flags", "stage_f_diagnostic",
+        "stage_f_leading_thickness_mm", "stage_f_trailing_thickness_mm",
+    )
+    with (output_dir / SCORE_RANKING_NAME).open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(columns)
+        for index, (name, values, normalized, total) in enumerate(ranked, 1):
+            f_rows = rows_by_stage["F"].get(name, [])
+            if len(f_rows) != 1:
+                reason = "Stage F has {} matching rows".format(len(f_rows))
+                report_issue(output_dir, "WARN: scoring {}: {}".format(name, reason))
+                geometry = ("unknown", "", reason, "", "")
+            else:
+                f_row = f_rows[0]
+                passed = f_row.get("passed")
+                if passed not in ("True", "False"):
+                    report_issue(output_dir, "WARN: scoring {}: invalid Stage F passed value {!r}".format(
+                        name, passed
+                    ))
+                    passed = "unknown"
+                geometry = (
+                    passed, f_row.get("flags", ""), f_row.get("diagnostic", ""),
+                    f_row.get("leading_thickness_mm", ""), f_row.get("trailing_thickness_mm", ""),
+                )
+            writer.writerow((index, Path(name).stem, name, total, *values, *normalized, *geometry))
+    with (output_dir / SCORE_SHORTLIST_NAME).open("w", encoding="utf-8", newline="\n") as handle:
+        for name, _, _, _ in ranked:
+            handle.write(name + "\n")
+    append_log_message(output_dir, "Scoring source: {}".format(source_dir))
+    print("[Score] Scored {} Stage E candidates from {} | {}".format(
+        len(ranked), source_dir, output_dir / SCORE_RANKING_NAME
+    ), flush=True)
+
+
+def run_plot_stage(score_path: Path, zip_path: Path, output_dir: Path, cache: Optional[GeometryCache]) -> bool:
+    """Plot scored geometries using the originating Stage F chord dimensions."""
+    log_path = score_path.parent / ERROR_LOG_NAME
+    sources = [
+        line[len("Scoring source: "):]
+        for line in log_path.read_text(encoding="utf-8").splitlines()
+        if line.startswith("Scoring source: ")
+    ]
+    if len(sources) != 1:
+        raise ValueError("score run must identify exactly one scoring source in {}".format(log_path))
+    stage_f_path = Path(sources[0]) / STAGE_F_RESULTS_NAME
+    with stage_f_path.open(newline="", encoding="utf-8") as handle:
+        f_rows: Dict[str, List[Dict[str, str]]] = {}
+        for row in csv.DictReader(handle):
+            name = row.get("dat_filename")
+            if name:
+                f_rows.setdefault(name, []).append(row)
+    score_bytes = score_path.read_bytes()
+    score_hash = hashlib.sha256(score_bytes).hexdigest()
+    reader = csv.DictReader(io.StringIO(score_bytes.decode("utf-8"), newline=""))
+    if not reader.fieldnames or not {"rank", "dat_filename", "total_score"}.issubset(reader.fieldnames):
+        raise ValueError("score ranking is missing required columns: {}".format(score_path))
+    scored = list(reader)
+    names = [row.get("dat_filename") for row in scored]
+    if any(not name for name in names) or len(set(names)) != len(names):
+        raise ValueError("score ranking has missing or duplicate airfoil names: {}".format(score_path))
+
+    plots: List[Tuple[Dict[str, str], Optional[List[Tuple[float, float]]], str]] = []
+    with zipfile.ZipFile(zip_path, "r") as archive:
+        members: Dict[str, List[zipfile.ZipInfo]] = {}
+        for info in archive.infolist():
+            if not info.is_dir():
+                members.setdefault(info.filename, []).append(info)
+        for row in scored:
+            name = row["dat_filename"]
+            matching_f = f_rows.get(name, [])
+            matching_members = members.get(name, [])
+            points: Optional[List[Tuple[float, float]]] = None
+            reason = ""
+            if len(matching_f) != 1:
+                reason = "Stage F has {} matching rows".format(len(matching_f))
+            elif len(matching_members) != 1:
+                reason = "ZIP has {} matching members".format(len(matching_members))
+            else:
+                try:
+                    chord = float(matching_f[0].get("tip_chord_mm", ""))
+                    if not math.isfinite(chord) or chord <= 0.0:
+                        raise ValueError("invalid Stage F tip chord")
+                    data = archive.read(matching_members[0])
+                    geometry = cache.get(data) if cache is not None else None
+                    if geometry is None:
+                        geometry = normalize_geometry(data)
+                    points = [(x * chord, y * chord) for x, y in geometry.points]
+                    if any(not math.isfinite(x) or not math.isfinite(y) for x, y in points):
+                        raise ValueError("scaled coordinates are not finite")
+                except (GeometryError, ValueError, OSError, zipfile.BadZipFile) as exc:
+                    reason = str(exc)
+            if reason:
+                report_issue(output_dir, "WARN: cannot plot {}: {}".format(name, reason))
+            plots.append((row, points, reason))
+
+    available = [points for _, points, _ in plots if points is not None]
+    paths: List[str] = []
+    controls: List[str] = []
+    palette = ("#0066cc", "#d43232", "#008060", "#8e44ad", "#bc6300", "#007c91", "#a52a65", "#52651b")
+    first = True
+    for index, (row, points, reason) in enumerate(plots):
+        color = palette[index % len(palette)]
+        label = "#{} {} | score {} | Stage F {}".format(
+            row["rank"], row["dat_filename"], row["total_score"], row.get("stage_f_passed", "unknown")
+        )
+        if points is None:
+            controls.append('<li><label><input type="checkbox" disabled> {} — {}</label></li>'.format(
+                html.escape(label), html.escape(reason)
+            ))
+            continue
+        point_text = " ".join("{:.12g},{:.12g}".format(x, -y) for x, y in points)
+        checked = " checked" if first else ""
+        hidden = "" if first else " hidden"
+        paths.append('<polygon id="foil-{}" class="foil" points="{}" stroke="{}"{} />'.format(
+            index, point_text, color, hidden
+        ))
+        controls.append(
+            '<li><label><input type="checkbox" data-target="foil-{}"{}> '
+            '<span class="swatch" style="background:{}"></span> {}</label></li>'.format(
+                index, checked, color, html.escape(label)
+            )
+        )
+        first = False
+
+    if available:
+        all_points = [point for points in available for point in points]
+        x_min = min(x for x, _ in all_points)
+        x_max = max(x for x, _ in all_points)
+        y_min = min(-y for _, y in all_points)
+        y_max = max(-y for _, y in all_points)
+        width = x_max - x_min
+        padding = width * 0.05
+        view_box = (x_min - padding, y_min - padding, width + 2 * padding, y_max - y_min + 2 * padding)
+        svg = (
+            '<svg viewBox="{}" role="img" aria-label="Airfoil geometries in millimetres">'
+            '<line x1="{}" y1="0" x2="{}" y2="0" class="axis" />{}</svg>'
+        ).format(" ".join("{:.12g}".format(value) for value in view_box),
+                 x_min, x_max, "".join(paths))
+        svg += '<p>All plotted bounds: x {:.3f} to {:.3f} mm, y {:.3f} to {:.3f} mm.</p>'.format(
+            x_min, x_max, -y_max, -y_min
+        )
+    else:
+        svg = '<p>No geometries are available to plot.</p>'
+
+    score_uri = html.escape(score_path.resolve().as_uri(), quote=True)
+    page = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scored airfoil geometries</title>
+<style>
+body { font: 16px system-ui, sans-serif; margin: 1.5rem; color: #17212b; }
+.plot { background: #f7f9fb; border: 1px solid #cbd5df; border-radius: 6px; padding: 1rem; }
+svg { width: 100%; height: 420px; display: block; }
+.foil { fill: none; stroke-width: 2; vector-effect: non-scaling-stroke; }
+.foil[hidden] { display: none; }
+.axis { stroke: #9caab6; stroke-width: 1; stroke-dasharray: 4 4; vector-effect: non-scaling-stroke; }
+ul { list-style: none; padding: 0; columns: 2 28rem; }
+li { break-inside: avoid; margin: 0.4rem 0; }
+label { cursor: pointer; } input:disabled + span { opacity: 0.5; }
+.swatch { display: inline-block; width: 1.1rem; height: 0.3rem; vertical-align: middle; }
+button { margin-right: 0.5rem; padding: 0.35rem 0.7rem; }
+</style></head><body>
+<h1>Scored airfoil geometries</h1>
+<p>Score source: <a href="__SCORE_URI__">__SCORE_PATH__</a><br>SHA-256: __SCORE_HASH__</p>
+<p>Coordinates are in millimetres, using each airfoil's Stage F tip chord.
+Geometry comes from the current ZIP; old runs did not record source geometry hashes.</p>
+<div class="plot">__SVG__<p>Horizontal: chordwise distance (mm); vertical: height (mm). Dashed line: y = 0.</p></div>
+<p><button type="button" id="show-all">Show all</button><button type="button" id="hide-all">Hide all</button></p>
+<ul>__CONTROLS__</ul>
+<script>
+const boxes = Array.from(document.querySelectorAll('input[data-target]'));
+function update(box) { document.getElementById(box.dataset.target).toggleAttribute('hidden', !box.checked); }
+boxes.forEach(box => box.addEventListener('change', () => update(box)));
+document.getElementById('show-all').addEventListener('click', () => {
+  boxes.forEach(box => { box.checked = true; update(box); });
+});
+document.getElementById('hide-all').addEventListener('click', () => {
+  boxes.forEach(box => { box.checked = false; update(box); });
+});
+</script></body></html>
+"""
+    page = page.replace("__SCORE_URI__", score_uri).replace("__SCORE_PATH__", html.escape(str(score_path.resolve())))
+    page = page.replace("__SCORE_HASH__", score_hash).replace("__SVG__", svg).replace("__CONTROLS__", "".join(controls))
+    output_path = output_dir / PLOT_NAME
+    output_path.write_text(page, encoding="utf-8")
+    append_log_message(output_dir, "Plot score source: {} (SHA-256 {})".format(score_path.resolve(), score_hash))
+    print("[Plot] Wrote {} geometries from {} to {}".format(len(available), score_path, output_path), flush=True)
+    return len(available) == len(scored)
+
+
 def run_stage2_ranking(
     members: Members,
     shortlist_path: Path,
@@ -2856,6 +3148,28 @@ def main() -> int:
     try:
         output_dir = create_run_output_dir(SCRIPT_DIR)
         LAST_RUN_OUTPUT_DIR = output_dir
+        if args.stage == "score":
+            source_dir = find_latest_complete_run(SCRIPT_DIR)
+            if source_dir is None:
+                report_issue(output_dir, "ERROR: no complete combined Stage 1 through F run found")
+                return 1
+            run_score_stage(source_dir, output_dir)
+            return 0
+        if args.stage == "plot":
+            shortlist = find_latest_completed_shortlist(
+                SCRIPT_DIR, SCORE_SHORTLIST_NAME, ERROR_LOG_NAME, SCORE_RANKING_NAME
+            )
+            if shortlist is None:
+                report_issue(output_dir, "ERROR: no complete score run found; run --stage score first")
+                return 1
+            cache_path = SCRIPT_DIR / CACHE_DB_NAME
+            cache_context = (
+                GeometryCache(cache_path) if cache_path.is_file() and not args.no_resume else nullcontext(None)
+            )
+            with cache_context as geometry_cache:
+                return 0 if run_plot_stage(
+                    shortlist.parent / SCORE_RANKING_NAME, SCRIPT_DIR / ZIP_NAME, output_dir, geometry_cache
+                ) else 1
         zip_path = SCRIPT_DIR / ZIP_NAME
         xfoil_path = resolve_xfoil(SCRIPT_DIR) if args.stage != "F" else None
         if not zip_path.is_file():
@@ -2865,8 +3179,8 @@ def main() -> int:
             report_issue(output_dir, "ERROR: xfoil.exe was not found beside the script or on PATH")
             return 1
 
-        if args.stage in ("2", "B", "C", "D", "E", "F"):
-            stage_name = "Stage 2" if args.stage == "2" else "Stage " + args.stage
+        if args.stage in ("B", "C", "D", "E", "F"):
+            stage_name = "Stage " + args.stage
             if args.stage == "F":
                 latest = find_latest_stage_e_shortlist
             elif args.stage == "E":
@@ -2902,7 +3216,7 @@ def main() -> int:
         members: List[Tuple[str, bytes]] = []
         with (output_dir / ERROR_LOG_NAME).open("w", encoding="utf-8") as log:
             # The ZIP limit is applied before a standalone shortlist is loaded.
-            if args.stage in ("2", "B", "C", "D", "E", "F") and args.limit is not None:
+            if args.stage in ("B", "C", "D", "E", "F") and args.limit is not None:
                 warning = (
                     "WARN: --stage {} with --limit={} limits ZIP members before shortlist filtering; "
                     "shortlisted airfoils beyond the first {} readable entries may be excluded."
@@ -2937,11 +3251,6 @@ def main() -> int:
                 # A combined run passes each newly written shortlist to the next stage.
                 if args.stage == "1" or combined:
                     run_stage1_prefilter(members, xfoil_path, args, output_dir, cache)
-                if args.stage == "2":
-                    if not run_stage2_ranking(
-                        members, shortlist_path, zip_path, xfoil_path, args, output_dir, cache
-                    ):
-                        return 1
                 if args.stage == "B" or combined:
                     run_stage_b_prefilter(members, shortlist_path, xfoil_path, args, output_dir, cache)
                 if args.stage == "C" or combined:
@@ -2958,7 +3267,7 @@ def main() -> int:
             geometry_context = nullcontext(None) if args.no_resume else GeometryCache(SCRIPT_DIR / CACHE_DB_NAME)
             with geometry_context as geometry_cache:
                 run_stage_f_filter(members, stage_f_input, args, output_dir, geometry_cache)
-    except (OSError, ValueError, sqlite3.Error, zipfile.BadZipFile) as exc:
+    except (OSError, ValueError, csv.Error, sqlite3.Error, zipfile.BadZipFile) as exc:
         try:
             report_issue(output_dir, "ERROR: {}".format(exc))
         except OSError as log_exc:
