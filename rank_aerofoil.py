@@ -8,6 +8,24 @@ any physically implausible row is rejected as a whole. A profile passes when
 its accepted polar has data and a positive peak CL/CD. All passing profiles
 are shortlisted by default (100%).
 
+Stage B runs Re=10,000 through 70,000 for the Stage 1 shortlist. It ranks each
+airfoil by its highest positive CL/CD across the seven Reynolds numbers and
+keeps 50% by default. A partial sweep remains eligible when at least one Re
+produces a positive CL/CD; each missing or failed Re is retained in the output.
+
+Stage C evaluates the Stage B shortlist at each airfoil's best Stage B angle.
+It sums CL/CD at that same angle across Re=10,000 through 70,000, counts
+missing or nonconverged points as zero, and keeps the top 50% by default.
+
+Stage D checks the Stage B optimum and its +/-3 degree points at the optimum
+Re. It retries missing points, rejects profiles without all three converged
+values, and ranks passing profiles by their worst percentage drop from the
+Stage B peak. It keeps the best 50% of passing profiles by default.
+
+Stage E finds each shortlisted profile's maximum CL across all accepted
+angles at Re=10,000 through 70,000. It ranks profiles with a positive maximum
+CL and keeps the best 50% by default, allowing partial Reynolds sweeps.
+
 Stage 2 runs 11 Reynolds sweeps (10,000 through 110,000) for that shortlist.
 Its score combines 60% peak CL/CD, 20% summed per-Re peak CL/CD at 10k-70k,
 10% sensitivity at plus/minus 3 degrees, and 10% peak CL. Metrics are min-max
@@ -26,12 +44,20 @@ Inputs
 
 Options and resume behavior
 ---------------------------
---stage chooses 1, 2, or both (default). --stage1-re changes the screening Re
-(default 50,000), --keep-pct changes the passing-profile percentage (default
-100), and --shortlist supplies the Stage 2 member-name list. In a combined run,
-a supplied --shortlist overrides the generated list for Stage 2. --workers
-defaults to the logical CPU count (or 4 if unavailable); --timeout defaults to
-60 seconds per XFOIL process. --limit restricts readable ZIP members.
+--stage chooses 1, 2, B, C, D, E, or all (default). --stage all runs Stage 1,
+B, C, D, and E; --stage both is an alias for all. Stage 2 remains available
+with --stage 2. --stage1-re changes the
+screening Re (default 50,000), --keep-pct changes the Stage 1 passing-profile
+percentage (default 100), and --stage-b-keep-pct changes Stage B's percentage
+(default 50); --stage-c-keep-pct independently changes Stage C's percentage
+(default 50), and --stage-d-keep-pct and --stage-e-keep-pct change the
+respective Stage D and E percentages (default 50 each).
+Standalone Stage 2 or B uses the latest Stage 1 shortlist; C, D, and E use the
+latest completed shortlist and accompanying checkpoint from the prior stage.
+--shortlist overrides the input list for standalone stages. A combined run
+feeds each newly generated shortlist to the next stage. --workers defaults to the
+logical CPU count (or 4 if unavailable); --timeout defaults to 60 seconds per
+XFOIL process. --limit restricts readable ZIP members.
 
 Each invocation writes into its own timestamped directory under runs/. A local
 SQLite cache reuses completed polar results when the airfoil bytes, XFOIL binary,
@@ -43,8 +69,12 @@ CLI usage
 ---------
   python rank_aerofoil.py --limit 10 --workers 8
   python rank_aerofoil.py --stage 1 --stage1-re 50000 --keep-pct 100
+  python rank_aerofoil.py --stage B --stage-b-keep-pct 50
+  python rank_aerofoil.py --stage C --stage-c-keep-pct 50
+  python rank_aerofoil.py --stage D --stage-d-keep-pct 50
+  python rank_aerofoil.py --stage E --stage-e-keep-pct 50
   python rank_aerofoil.py --stage 2 --shortlist runs/<run-id>/stage1_shortlist.txt
-  python rank_aerofoil.py --stage both --timeout 60 --no-resume
+  python rank_aerofoil.py --stage all --timeout 60 --no-resume
 
 Outputs
 -------
@@ -59,8 +89,14 @@ rewriting the existing file.
 Changing Stage 1 Re, airfoil bytes, XFOIL executable, or command protocol
 produces a distinct cache entry. The cache and run outputs are local and should
 not be committed. A Stage 2-only run uses the most recent Stage 1 shortlist
-unless one is supplied. Top-ten polar exports are written into the current
-run's output directory and can reuse the SQLite cache.
+unless one is supplied. Stages B and C use the same cache for their seven
+Reynolds polars; their per-run CSV/checkpoints contain derived CL/CD metrics.
+Stage C retries missing cached polars and records missing points as zero.
+Stage D reuses the optimum-Re polar, caching any expanded/retried polar under
+its own command protocol, and flags missing points as failed.
+Stage E reuses the seven standard polars, rerunning any missing cache entries.
+Top-ten polar exports are written into the current run's output directory by
+Stage 2 and can reuse the SQLite cache.
 """
 
 # Future annotations keep result and mapping type hints independent of the
@@ -103,6 +139,18 @@ CHECKPOINT_NAME = "checkpoint_results.jsonl"
 STAGE1_CHECKPOINT_NAME = "stage1_checkpoint.jsonl"
 STAGE1_RANKING_NAME = "stage1_prefilter.csv"
 STAGE1_SHORTLIST_NAME = "stage1_shortlist.txt"
+STAGE_B_CHECKPOINT_NAME = "stage_b_checkpoint.jsonl"
+STAGE_B_RANKING_NAME = "stage_b_prefilter.csv"
+STAGE_B_SHORTLIST_NAME = "stage_b_shortlist.txt"
+STAGE_C_CHECKPOINT_NAME = "stage_c_checkpoint.jsonl"
+STAGE_C_RANKING_NAME = "stage_c_prefilter.csv"
+STAGE_C_SHORTLIST_NAME = "stage_c_shortlist.txt"
+STAGE_D_CHECKPOINT_NAME = "stage_d_checkpoint.jsonl"
+STAGE_D_RANKING_NAME = "stage_d_prefilter.csv"
+STAGE_D_SHORTLIST_NAME = "stage_d_shortlist.txt"
+STAGE_E_CHECKPOINT_NAME = "stage_e_checkpoint.jsonl"
+STAGE_E_RANKING_NAME = "stage_e_prefilter.csv"
+STAGE_E_SHORTLIST_NAME = "stage_e_shortlist.txt"
 RANKING_NAME = "airfoil_rankings.csv"
 ERROR_LOG_NAME = "run_errors.log"
 CACHE_DB_NAME = "polar_cache.sqlite3"
@@ -112,6 +160,7 @@ POLAR_CACHE_VERSION = 1
 # The full search and the lower-Re sum deliberately use different Re ranges.
 RE_VALUES = tuple(range(10_000, 110_001, 10_000))
 SUM_RE_VALUES = tuple(range(10_000, 70_001, 10_000))
+STAGE_B_RE_VALUES = tuple(range(10_000, 70_001, 10_000))
 POLAR_FILENAME = "polar.pol"
 
 
@@ -158,17 +207,21 @@ class PolarCache:
                 digest.update(chunk)
         return digest.hexdigest()
 
-    def _cache_key(self, dat_bytes: bytes, reynolds: int) -> str:
+    def _cache_key(self, dat_bytes: bytes, reynolds: int, commands: Optional[str] = None) -> str:
         inputs = (
             str(POLAR_CACHE_VERSION),
             hashlib.sha256(dat_bytes).hexdigest(),
             self._xfoil_sha256,
-            hashlib.sha256(build_xfoil_commands(reynolds).encode("utf-8")).hexdigest(),
+            hashlib.sha256(
+                (build_xfoil_commands(reynolds) if commands is None else commands).encode("utf-8")
+            ).hexdigest(),
         )
         return hashlib.sha256("\0".join(inputs).encode("ascii")).hexdigest()
 
-    def get(self, dat_bytes: bytes, reynolds: int) -> Optional[CachedPolarResult]:
-        cache_key = self._cache_key(dat_bytes, reynolds)
+    def get(
+        self, dat_bytes: bytes, reynolds: int, commands: Optional[str] = None
+    ) -> Optional[CachedPolarResult]:
+        cache_key = self._cache_key(dat_bytes, reynolds, commands)
         with self._lock:
             row = self._connection.execute(
                 "SELECT result_json FROM polar_cache WHERE cache_key = ?", (cache_key,)
@@ -192,6 +245,7 @@ class PolarCache:
         dat_bytes: bytes,
         reynolds: int,
         result: CachedPolarResult,
+        commands: Optional[str] = None,
     ) -> None:
         records, flags, diagnostic = result
         if any(
@@ -209,7 +263,7 @@ class PolarCache:
             "flags": flags,
             "diagnostic": diagnostic,
         }, separators=(",", ":"), sort_keys=True)
-        cache_key = self._cache_key(dat_bytes, reynolds)
+        cache_key = self._cache_key(dat_bytes, reynolds, commands)
         with self._lock:
             self._connection.execute(
                 "INSERT OR REPLACE INTO polar_cache (cache_key, result_json) VALUES (?, ?)",
@@ -256,6 +310,45 @@ def find_latest_shortlist(script_dir: Path) -> Optional[Path]:
                 return shortlist
     legacy_shortlist = script_dir / STAGE1_SHORTLIST_NAME
     return legacy_shortlist if legacy_shortlist.is_file() else None
+
+
+def find_latest_completed_shortlist(
+    script_dir: Path, shortlist_name: str, checkpoint_name: str, ranking_name: str
+) -> Optional[Path]:
+    """Find the most recently written shortlist with its completed-stage files."""
+    runs_dir = script_dir / RUNS_DIR_NAME
+    if not runs_dir.is_dir():
+        return None
+    candidates = [
+        path / shortlist_name
+        for path in runs_dir.iterdir()
+        if path.is_dir()
+        and (path / shortlist_name).is_file()
+        and (path / checkpoint_name).is_file()
+        and (path / ranking_name).is_file()
+    ]
+    return max(candidates, key=lambda path: path.stat().st_mtime_ns, default=None)
+
+
+def find_latest_stage_b_shortlist(script_dir: Path) -> Optional[Path]:
+    """Find the latest completed Stage B shortlist."""
+    return find_latest_completed_shortlist(
+        script_dir, STAGE_B_SHORTLIST_NAME, STAGE_B_CHECKPOINT_NAME, STAGE_B_RANKING_NAME
+    )
+
+
+def find_latest_stage_c_shortlist(script_dir: Path) -> Optional[Path]:
+    """Find the latest completed Stage C shortlist."""
+    return find_latest_completed_shortlist(
+        script_dir, STAGE_C_SHORTLIST_NAME, STAGE_C_CHECKPOINT_NAME, STAGE_C_RANKING_NAME
+    )
+
+
+def find_latest_stage_d_shortlist(script_dir: Path) -> Optional[Path]:
+    """Find the latest completed Stage D shortlist."""
+    return find_latest_completed_shortlist(
+        script_dir, STAGE_D_SHORTLIST_NAME, STAGE_D_CHECKPOINT_NAME, STAGE_D_RANKING_NAME
+    )
 
 
 def resolve_xfoil(script_dir: Path) -> Optional[Path]:
@@ -338,6 +431,20 @@ def build_xfoil_commands(reynolds: int) -> str:
     return "\n".join(commands) + "\n"
 
 
+def build_stage_d_commands(reynolds: int, alpha: float) -> str:
+    """Extend the usual polar and retry the two sensitivity angles."""
+    upper = max(12.0, math.ceil((alpha + 3.0) * 2.0) / 2.0)
+    lower = min(-8.0, math.floor((alpha - 3.0) * 2.0) / 2.0)
+    commands = build_xfoil_commands(reynolds)
+    commands = commands.replace("ASEQ 0 12 0.5", "ASEQ 0 {:.2f} 0.5".format(upper))
+    commands = commands.replace("ASEQ 0 -8 -0.5", "ASEQ 0 {:.2f} -0.5".format(lower))
+    retry = []
+    for target in (alpha - 3.0, alpha, alpha + 3.0):
+        step = 0.5 if target >= 0.0 else -0.5
+        retry.extend(("INIT", "ASEQ 0 {:.2f} {}".format(target, step), "ALFA {:.2f}".format(target)))
+    return commands.replace("\nPACC\n\nQUIT\n", "\n" + "\n".join(retry) + "\nPACC\n\nQUIT\n")
+
+
 def parse_polar(text: str) -> Dict[float, Tuple[float, float, float]]:
     """Parse XFOIL .pol text and deduplicate rounded angle keys.
 
@@ -389,6 +496,7 @@ def execute_polar(
     temp_dir: Path,
     reynolds: int,
     timeout_seconds: float,
+    commands: Optional[str] = None,
 ) -> Tuple[Optional[Dict[float, Tuple[float, float, float]]], List[str], str]:
     """Execute one XFOIL polar with a hard timeout and isolated local files.
 
@@ -402,6 +510,8 @@ def execute_polar(
         Reynolds number for this polar.
     timeout_seconds : float
         Per-polar subprocess timeout in seconds.
+    commands : Optional[str]
+        Optional alternate XFOIL protocol; None uses the standard polar.
 
     Returns
     -------
@@ -449,7 +559,7 @@ def execute_polar(
             # Feeding the complete command protocol lets XFOIL run unattended,
             # including both positive and negative angle sweeps for this Reynolds number.
             stdout, stderr = proc.communicate(
-                build_xfoil_commands(reynolds),
+                build_xfoil_commands(reynolds) if commands is None else commands,
                 timeout=timeout_seconds,
             )
         except subprocess.TimeoutExpired:
@@ -1372,7 +1482,7 @@ def parse_args() -> argparse.Namespace:
     ----------
     Negative --limit values are normalized to zero and negative/zero workers
     are rejected with argparse errors. Timeout must be finite and positive,
-    Stage 1 Re must be positive, and keep percentage must be finite in (0, 100].
+    Stage 1 Re must be positive, and keep percentages must be finite in (0, 100].
     Invalid arguments are logged before argparse exits.
     """
     # ArgumentParser is subclassed so each invalid invocation gets its own log.
@@ -1380,7 +1490,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--limit", type=int, default=None, help="Evaluate only the first N airfoils")
     parser.add_argument("--workers", type=int, default=os.cpu_count() or 4, help="Parallel Reynolds task count")
     parser.add_argument("--timeout", type=float, default=60.0, help="Per-Re XFOIL timeout in seconds")
-    parser.add_argument("--stage", choices=("1", "2", "both"), default="both", help="Screening stages to run")
+    parser.add_argument("--stage", choices=("1", "2", "B", "C", "D", "E", "all", "both"), default="all",
+                        help="Run one stage, or all stages 1/B/C/D/E (both is an alias for all)")
     parser.add_argument("--stage1-re", type=int, default=50_000, help="Stage 1 Reynolds number (default: 50000)")
     parser.add_argument(
         "--keep-pct",
@@ -1388,7 +1499,32 @@ def parse_args() -> argparse.Namespace:
         default=100.0,
         help="Percentage of passing Stage 1 profiles retained (default: 100)",
     )
-    parser.add_argument("--shortlist", type=Path, default=None, help="Stage 2 shortlist path")
+    parser.add_argument(
+        "--stage-b-keep-pct",
+        type=float,
+        default=50.0,
+        help="Percentage of eligible Stage B profiles retained (default: 50)",
+    )
+    parser.add_argument(
+        "--stage-c-keep-pct",
+        type=float,
+        default=50.0,
+        help="Percentage of Stage C profiles retained (default: 50)",
+    )
+    parser.add_argument(
+        "--stage-d-keep-pct",
+        type=float,
+        default=50.0,
+        help="Percentage of passing Stage D profiles retained (default: 50)",
+    )
+    parser.add_argument(
+        "--stage-e-keep-pct",
+        type=float,
+        default=50.0,
+        help="Percentage of passing Stage E profiles retained (default: 50)",
+    )
+    parser.add_argument("--shortlist", type=Path, default=None,
+                        help="Input shortlist for standalone Stage 2, B, C, D, or E")
     parser.add_argument(
         "--no-resume",
         action="store_true",
@@ -1406,6 +1542,14 @@ def parse_args() -> argparse.Namespace:
         parser.error("--stage1-re must be greater than 0")
     if not math.isfinite(args.keep_pct) or not 0.0 < args.keep_pct <= 100.0:
         parser.error("--keep-pct must be greater than 0 and at most 100")
+    if not math.isfinite(args.stage_b_keep_pct) or not 0.0 < args.stage_b_keep_pct <= 100.0:
+        parser.error("--stage-b-keep-pct must be greater than 0 and at most 100")
+    if not math.isfinite(args.stage_c_keep_pct) or not 0.0 < args.stage_c_keep_pct <= 100.0:
+        parser.error("--stage-c-keep-pct must be greater than 0 and at most 100")
+    if not math.isfinite(args.stage_d_keep_pct) or not 0.0 < args.stage_d_keep_pct <= 100.0:
+        parser.error("--stage-d-keep-pct must be greater than 0 and at most 100")
+    if not math.isfinite(args.stage_e_keep_pct) or not 0.0 < args.stage_e_keep_pct <= 100.0:
+        parser.error("--stage-e-keep-pct must be greater than 0 and at most 100")
     return args
 
 
@@ -1597,6 +1741,636 @@ def run_stage1_prefilter(
         len(selected), args.stage1_re, cutoff, shortlist_path), flush=True)
 
 
+def run_stage_b_prefilter(
+    members: Members,
+    shortlist_path: Path,
+    xfoil_path: Path,
+    args: argparse.Namespace,
+    output_dir: Path,
+    cache: Optional[PolarCache] = None,
+) -> None:
+    """Sweep the Stage 1 shortlist over seven Reynolds numbers and filter it.
+
+    A profile is eligible when at least one accepted Re polar has a positive
+    CL/CD. Failed or non-positive Re values remain visible in the output but do
+    not prevent the profile from being ranked by its best available value.
+    """
+    if not shortlist_path.is_file():
+        raise FileNotFoundError("Stage B shortlist not found: {}".format(shortlist_path))
+
+    shortlist = {
+        line.strip()
+        for line in shortlist_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    }
+    selected = [(name, data) for name, data in members if name in shortlist]
+    available_names = {name for name, _ in selected}
+    for name in sorted(shortlist - available_names):
+        message = "WARN: Stage B shortlist member not found in selected ZIP inputs: {}".format(name)
+        print(message, file=sys.stderr, flush=True)
+        with (output_dir / ERROR_LOG_NAME).open("a", encoding="utf-8") as log:
+            log.write(message + "\n")
+
+    checkpoint_path = output_dir / STAGE_B_CHECKPOINT_NAME
+    previous = {} if args.no_resume else read_checkpoint(checkpoint_path)
+    results: Dict[str, Result] = {
+        name: previous[name] for name, _ in selected if name in previous
+    }
+    initial_count = len(results)
+    pending = [(name, data) for name, data in selected if name not in results]
+    remaining = {name: len(STAGE_B_RE_VALUES) for name, _ in pending}
+    partial: Dict[str, Result] = {}
+    timeouts = sum(count_timeout_errors(result) for result in results.values())
+    errors = sum(has_airfoil_error(result) for result in results.values())
+    start = time.monotonic()
+    mode = "w" if args.no_resume else "a"
+
+    with checkpoint_path.open(mode, encoding="utf-8") as checkpoint, \
+            (output_dir / ERROR_LOG_NAME).open("a", encoding="utf-8") as log:
+        for name, reynolds, records, flags, diagnostic in iter_re_results(
+            pending, STAGE_B_RE_VALUES, xfoil_path, args.timeout, args.workers, cache
+        ):
+            if name not in partial:
+                result: Result = {
+                    "dat_filename": name,
+                    "airfoil_name": Path(name).stem,
+                    "best_cl_cd": 0.0,
+                    "best_re": None,
+                    "best_opt_alpha": None,
+                    "flags": [],
+                }
+                for value in STAGE_B_RE_VALUES:
+                    result["max_cl_cd_{}".format(value)] = 0.0
+                    result["opt_alpha_{}".format(value)] = None
+                    result["converged_{}".format(value)] = False
+                partial[name] = result
+
+            best_ratio = 0.0
+            opt_alpha: Optional[float] = None
+            for key in sorted(records or {}):
+                alpha, cl, cd = (records or {})[key]
+                if cd > 0.0 and cl / cd > best_ratio:
+                    best_ratio = cl / cd
+                    opt_alpha = alpha
+
+            result = partial[name]
+            result["max_cl_cd_{}".format(reynolds)] = best_ratio
+            result["opt_alpha_{}".format(reynolds)] = opt_alpha
+            result["converged_{}".format(reynolds)] = bool(records)
+            result["flags"] = list(result["flags"]) + list(flags)
+            current_best = float(result["best_cl_cd"])
+            current_re = result["best_re"]
+            if best_ratio > current_best or (
+                best_ratio > 0.0 and best_ratio == current_best
+                and (current_re is None or reynolds < int(current_re))
+            ):
+                result["best_cl_cd"] = best_ratio
+                result["best_re"] = reynolds
+                result["best_opt_alpha"] = opt_alpha
+
+            if diagnostic:
+                append_error_log(log, name, ["{} {}".format(name, diagnostic)])
+            if flags:
+                append_error_log(log, name, [
+                    "{} EXECUTION_FLAGS: {}".format(name, ";".join(sorted(set(flags))))
+                ])
+
+            remaining[name] -= 1
+            if remaining[name] != 0:
+                continue
+
+            result["flags"] = sorted(set(str(flag) for flag in result["flags"]))
+            result["eligible"] = float(result["best_cl_cd"]) > 0.0
+            append_checkpoint(checkpoint, result)
+            results[name] = result
+            timeouts += count_timeout_errors(result)
+            errors += has_airfoil_error(result)
+            elapsed = time.monotonic() - start
+            newly_completed = len(results) - initial_count
+            rate = newly_completed / elapsed if elapsed > 0.0 else 0.0
+            eta = (len(selected) - len(results)) / rate if rate > 0.0 else 0.0
+            best_re = result["best_re"] if result["best_re"] is not None else "none"
+            print("[Stage B] {} | {}/{} completed | best_cl_cd={:.4f} at Re={} | "
+                  "elapsed {:.1f}s | ETA {:.1f}s | timeouts={} | errors={}".format(
+                      name, len(results), len(selected), float(result["best_cl_cd"]),
+                      best_re, elapsed, eta, timeouts, errors
+                  ), flush=True)
+
+    ranked = [results[name] for name, _ in selected if name in results]
+    ranked.sort(
+        key=lambda item: (bool(item.get("eligible")), float(item["best_cl_cd"])),
+        reverse=True,
+    )
+    columns = ["stage_b_rank", "airfoil_name", "dat_filename", "best_cl_cd",
+               "best_re", "best_opt_alpha"]
+    for reynolds in STAGE_B_RE_VALUES:
+        columns.extend((
+            "max_cl_cd_{}".format(reynolds),
+            "opt_alpha_{}".format(reynolds),
+            "converged_{}".format(reynolds),
+        ))
+    columns.extend(("eligible", "flags"))
+    ranking_path = output_dir / STAGE_B_RANKING_NAME
+    with ranking_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
+        writer.writeheader()
+        for index, result in enumerate(ranked, 1):
+            row = dict(result)
+            row["stage_b_rank"] = index
+            row["flags"] = ";".join(str(flag) for flag in result["flags"])
+            writer.writerow(row)
+
+    eligible = [item for item in ranked if bool(item.get("eligible"))]
+    keep_count = math.ceil(len(eligible) * args.stage_b_keep_pct / 100.0)
+    retained = eligible[:keep_count]
+    stage_b_shortlist = output_dir / STAGE_B_SHORTLIST_NAME
+    temporary_shortlist = stage_b_shortlist.with_suffix(".tmp")
+    with temporary_shortlist.open("w", encoding="utf-8", newline="\n") as handle:
+        for item in retained:
+            handle.write(str(item["dat_filename"]) + "\n")
+    temporary_shortlist.replace(stage_b_shortlist)
+    cutoff = "{:.4f}".format(float(retained[-1]["best_cl_cd"])) if retained else "none"
+    print("[Stage B] Shortlisted {} airfoils | keep={}% | cutoff best_cl_cd={} | {}".format(
+        len(retained), args.stage_b_keep_pct, cutoff, stage_b_shortlist
+    ), flush=True)
+
+
+def run_stage_c_prefilter(
+    members: Members,
+    shortlist_path: Path,
+    xfoil_path: Path,
+    args: argparse.Namespace,
+    output_dir: Path,
+    cache: Optional[PolarCache] = None,
+) -> None:
+    """Rank the Stage B shortlist by summed CL/CD at its saved best angle."""
+    if not shortlist_path.is_file():
+        raise FileNotFoundError("Stage C shortlist not found: {}".format(shortlist_path))
+    stage_b_checkpoint = shortlist_path.parent / STAGE_B_CHECKPOINT_NAME
+    if not stage_b_checkpoint.is_file():
+        raise FileNotFoundError("Stage B checkpoint not found: {}".format(stage_b_checkpoint))
+
+    shortlist = {
+        line.strip()
+        for line in shortlist_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    }
+    selected = [(name, data) for name, data in members if name in shortlist]
+    for name in sorted(shortlist - {name for name, _ in selected}):
+        report_issue(output_dir, "WARN: Stage C shortlist member not found in selected ZIP inputs: {}".format(name))
+
+    stage_b_results = read_checkpoint(stage_b_checkpoint)
+    angles: Dict[str, float] = {}
+    for name, _ in selected:
+        stage_b_result = stage_b_results.get(name)
+        alpha = stage_b_result.get("best_opt_alpha") if stage_b_result else None
+        if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not math.isfinite(alpha):
+            raise ValueError("Stage B checkpoint has no valid best angle for {}".format(name))
+        angles[name] = float(alpha)
+
+    checkpoint_path = output_dir / STAGE_C_CHECKPOINT_NAME
+    previous = {} if args.no_resume else read_checkpoint(checkpoint_path)
+    results: Dict[str, Result] = {
+        name: previous[name] for name, _ in selected if name in previous
+    }
+    initial_count = len(results)
+    pending = [(name, data) for name, data in selected if name not in results]
+    remaining = {name: len(STAGE_B_RE_VALUES) for name, _ in pending}
+    partial: Dict[str, Result] = {}
+    start = time.monotonic()
+    timeouts = sum(count_timeout_errors(result) for result in results.values())
+    errors = sum(has_airfoil_error(result) for result in results.values())
+    mode = "w" if args.no_resume else "a"
+
+    with checkpoint_path.open(mode, encoding="utf-8") as checkpoint, \
+            (output_dir / ERROR_LOG_NAME).open("a", encoding="utf-8") as log:
+        for name, reynolds, records, flags, diagnostic in iter_re_results(
+            pending, STAGE_B_RE_VALUES, xfoil_path, args.timeout, args.workers, cache
+        ):
+            if name not in partial:
+                partial[name] = {
+                    "dat_filename": name,
+                    "airfoil_name": Path(name).stem,
+                    "best_opt_alpha": angles[name],
+                    "best_re": stage_b_results[name].get("best_re"),
+                    "best_cl_cd": stage_b_results[name].get("best_cl_cd"),
+                    "flags": [],
+                }
+            result = partial[name]
+            ratio = lookup_cl_cd(records, angles[name]) if records else None
+            point_flags = list(flags)
+            if ratio is None:
+                ratio = 0.0
+                point_flags.append("MISSING_ALPHA_RE_{}".format(reynolds))
+            result["cl_cd_{}".format(reynolds)] = ratio
+            result["flags"] = list(result["flags"]) + point_flags
+            if diagnostic:
+                append_error_log(log, name, ["{} {}".format(name, diagnostic)])
+            if point_flags:
+                append_error_log(log, name, [
+                    "{} STAGE_C_FLAGS: {}".format(name, ";".join(sorted(set(point_flags))))
+                ])
+
+            remaining[name] -= 1
+            if remaining[name] != 0:
+                continue
+            result["sum_cl_cd"] = math.fsum(
+                float(result["cl_cd_{}".format(value)]) for value in STAGE_B_RE_VALUES
+            )
+            result["flags"] = sorted(set(str(flag) for flag in result["flags"]))
+            append_checkpoint(checkpoint, result)
+            results[name] = result
+            del partial[name]
+            timeouts += count_timeout_errors(result)
+            errors += has_airfoil_error(result)
+            elapsed = time.monotonic() - start
+            newly_completed = len(results) - initial_count
+            rate = newly_completed / elapsed if elapsed > 0.0 else 0.0
+            eta = (len(selected) - len(results)) / rate if rate > 0.0 else 0.0
+            print("[Stage C] {} | {}/{} completed | alpha={} | sum_cl_cd={:.4f} | "
+                  "elapsed {:.1f}s | ETA {:.1f}s | timeouts={} | errors={}".format(
+                      name, len(results), len(selected), angles[name], float(result["sum_cl_cd"]),
+                      elapsed, eta, timeouts, errors
+                  ), flush=True)
+
+    ranked = [results[name] for name, _ in selected if name in results]
+    ranked.sort(key=lambda item: float(item["sum_cl_cd"]), reverse=True)
+    columns = ["stage_c_rank", "airfoil_name", "dat_filename", "best_opt_alpha",
+               "best_re", "best_cl_cd", "sum_cl_cd"]
+    columns.extend("cl_cd_{}".format(value) for value in STAGE_B_RE_VALUES)
+    columns.append("flags")
+    with (output_dir / STAGE_C_RANKING_NAME).open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
+        writer.writeheader()
+        for index, result in enumerate(ranked, 1):
+            row = dict(result)
+            row["stage_c_rank"] = index
+            row["flags"] = ";".join(str(flag) for flag in result["flags"])
+            writer.writerow(row)
+
+    keep_count = math.ceil(len(ranked) * args.stage_c_keep_pct / 100.0)
+    retained = ranked[:keep_count]
+    shortlist_output = output_dir / STAGE_C_SHORTLIST_NAME
+    temporary_shortlist = shortlist_output.with_suffix(".tmp")
+    with temporary_shortlist.open("w", encoding="utf-8", newline="\n") as handle:
+        for item in retained:
+            handle.write(str(item["dat_filename"]) + "\n")
+    temporary_shortlist.replace(shortlist_output)
+    cutoff = "{:.4f}".format(float(retained[-1]["sum_cl_cd"])) if retained else "none"
+    print("[Stage C] Shortlisted {} airfoils | keep={}% | cutoff sum_cl_cd={} | {}".format(
+        len(retained), args.stage_c_keep_pct, cutoff, shortlist_output
+    ), flush=True)
+
+
+def run_stage_d_task(
+    name: str,
+    dat_bytes: bytes,
+    xfoil_path: Path,
+    reynolds: int,
+    alpha: float,
+    best_ratio: float,
+    timeout: float,
+    cache: Optional[PolarCache],
+) -> Tuple[Result, List[str]]:
+    """Evaluate the saved optimum and its two sensitivity points."""
+    _, _, records, flags, diagnostic = run_single_re_task(
+        name, dat_bytes, xfoil_path, reynolds, timeout, cache
+    )
+    diagnostics = [diagnostic] if diagnostic else []
+    point_angles = {"at_best": alpha, "minus3": alpha - 3.0, "plus3": alpha + 3.0}
+    values = {
+        key: lookup_cl_cd(records, angle) if records else None
+        for key, angle in point_angles.items()
+    }
+
+    if any(value is None for value in values.values()):
+        commands = build_stage_d_commands(reynolds, alpha)
+        cached = cache.get(dat_bytes, reynolds, commands) if cache is not None else None
+        if cached is None:
+            with tempfile.TemporaryDirectory(prefix="rank_aerofoil_stage_d_") as tmp:
+                temp_dir = Path(tmp)
+                (temp_dir / "foil.dat").write_bytes(dat_bytes)
+                cached = execute_polar(xfoil_path, temp_dir, reynolds, timeout, commands)
+            if cache is not None:
+                cache.put(dat_bytes, reynolds, cached, commands)
+        expanded_records, expanded_flags, expanded_diagnostic = cached
+        flags.extend(expanded_flags)
+        if expanded_diagnostic:
+            diagnostics.append(expanded_diagnostic)
+        if expanded_records:
+            for key, angle in point_angles.items():
+                if values[key] is None:
+                    values[key] = lookup_cl_cd(expanded_records, angle)
+
+    for key, value in values.items():
+        if value is None:
+            flags.append("MISSING_STAGE_D_{}".format(key.upper()))
+    peak = values["at_best"]
+    minus = values["minus3"]
+    plus = values["plus3"]
+    passed = peak is not None and peak > 0.0 and minus is not None and plus is not None
+    if peak is not None and peak <= 0.0:
+        flags.append("NON_POSITIVE_STAGE_D_PEAK")
+    drop_minus = (best_ratio - minus) / best_ratio * 100.0 if passed and minus is not None else None
+    drop_plus = (best_ratio - plus) / best_ratio * 100.0 if passed and plus is not None else None
+    worst_drop = max(drop_minus, drop_plus) if drop_minus is not None and drop_plus is not None else None
+    result: Result = {
+        "dat_filename": name,
+        "airfoil_name": Path(name).stem,
+        "best_re": reynolds,
+        "best_opt_alpha": alpha,
+        "best_cl_cd": best_ratio,
+        "cl_cd_at_best": peak,
+        "cl_cd_minus3": minus,
+        "cl_cd_plus3": plus,
+        "drop_minus3_pct": drop_minus,
+        "drop_plus3_pct": drop_plus,
+        "worst_drop_pct": worst_drop,
+        "passed": passed,
+        "flags": sorted(set(flags)),
+    }
+    return result, diagnostics
+
+
+def run_stage_d_prefilter(
+    members: Members,
+    shortlist_path: Path,
+    xfoil_path: Path,
+    args: argparse.Namespace,
+    output_dir: Path,
+    cache: Optional[PolarCache] = None,
+) -> None:
+    """Rank Stage C's shortlist by the worst CL/CD drop at alpha +/- 3."""
+    if not shortlist_path.is_file():
+        raise FileNotFoundError("Stage D shortlist not found: {}".format(shortlist_path))
+    stage_c_checkpoint = shortlist_path.parent / STAGE_C_CHECKPOINT_NAME
+    if not stage_c_checkpoint.is_file():
+        raise FileNotFoundError("Stage C checkpoint not found: {}".format(stage_c_checkpoint))
+    shortlist = {
+        line.strip()
+        for line in shortlist_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    }
+    selected = [(name, data) for name, data in members if name in shortlist]
+    for name in sorted(shortlist - {name for name, _ in selected}):
+        report_issue(output_dir, "WARN: Stage D shortlist member not found in selected ZIP inputs: {}".format(name))
+
+    stage_c_results = read_checkpoint(stage_c_checkpoint)
+    legacy_checkpoint = shortlist_path.parent / STAGE_B_CHECKPOINT_NAME
+    legacy_results = read_checkpoint(legacy_checkpoint) if legacy_checkpoint.is_file() else {}
+    optima: Dict[str, Tuple[int, float, float]] = {}
+    for name, _ in selected:
+        item = stage_c_results.get(name, {})
+        alpha = item.get("best_opt_alpha")
+        reynolds = item.get("best_re")
+        best_ratio = item.get("best_cl_cd")
+        legacy = legacy_results.get(name, {})
+        if (reynolds is None or best_ratio is None) and alpha == legacy.get("best_opt_alpha"):
+            reynolds = legacy.get("best_re")
+            best_ratio = legacy.get("best_cl_cd")
+        valid_alpha = not isinstance(alpha, bool) and isinstance(alpha, (int, float)) and math.isfinite(alpha)
+        valid_re = not isinstance(reynolds, bool) and isinstance(reynolds, int) and reynolds in STAGE_B_RE_VALUES
+        valid_ratio = (
+            not isinstance(best_ratio, bool) and isinstance(best_ratio, (int, float))
+            and math.isfinite(best_ratio) and best_ratio > 0.0
+        )
+        if not (valid_alpha and valid_re and valid_ratio):
+            raise ValueError(
+                "Stage C checkpoint lacks a valid Stage B optimum for {}; "
+                "rerun Stage C using the correct Stage B shortlist".format(name)
+            )
+        optima[name] = (int(reynolds), float(alpha), float(best_ratio))
+
+    checkpoint_path = output_dir / STAGE_D_CHECKPOINT_NAME
+    previous = {} if args.no_resume else read_checkpoint(checkpoint_path)
+    results: Dict[str, Result] = {name: previous[name] for name, _ in selected if name in previous}
+    initial_count = len(results)
+    pending = iter((name, data) for name, data in selected if name not in results)
+    timeouts = sum(count_timeout_errors(result) for result in results.values())
+    errors = sum(has_airfoil_error(result) for result in results.values())
+    start = time.monotonic()
+    mode = "w" if args.no_resume else "a"
+
+    with checkpoint_path.open(mode, encoding="utf-8") as checkpoint, \
+            (output_dir / ERROR_LOG_NAME).open("a", encoding="utf-8") as log, \
+            concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as executor:
+        futures: Dict[concurrent.futures.Future[Tuple[Result, List[str]]], str] = {}
+        exhausted = False
+        while futures or not exhausted:
+            while not exhausted and len(futures) < args.workers * 2:
+                try:
+                    name, dat_bytes = next(pending)
+                except StopIteration:
+                    exhausted = True
+                    break
+                reynolds, alpha, best_ratio = optima[name]
+                future = executor.submit(
+                    run_stage_d_task, name, dat_bytes, xfoil_path, reynolds, alpha,
+                    best_ratio, args.timeout, cache,
+                )
+                futures[future] = name
+            if not futures:
+                break
+            done, _ = concurrent.futures.wait(futures, return_when=concurrent.futures.FIRST_COMPLETED)
+            for future in done:
+                name = futures.pop(future)
+                result, diagnostics = future.result()
+                append_checkpoint(checkpoint, result)
+                append_error_log(log, name, ["{} {}".format(name, line) for line in diagnostics])
+                if result["flags"]:
+                    append_error_log(log, name, [
+                        "{} STAGE_D_FLAGS: {}".format(name, ";".join(str(flag) for flag in result["flags"]))
+                    ])
+                results[name] = result
+                timeouts += count_timeout_errors(result)
+                errors += has_airfoil_error(result)
+                elapsed = time.monotonic() - start
+                newly_completed = len(results) - initial_count
+                rate = newly_completed / elapsed if elapsed > 0.0 else 0.0
+                eta = (len(selected) - len(results)) / rate if rate > 0.0 else 0.0
+                status = (
+                    "worst_drop_pct={:.4f}".format(float(result["worst_drop_pct"]))
+                    if result["passed"] else "failed"
+                )
+                print("[Stage D] {} | {}/{} completed | {} | elapsed {:.1f}s | "
+                      "ETA {:.1f}s | timeouts={} | errors={}".format(
+                          name, len(results), len(selected), status, elapsed, eta, timeouts, errors
+                      ), flush=True)
+
+    ranked = [results[name] for name, _ in selected if name in results]
+    ranked.sort(key=lambda item: (
+        not bool(item["passed"]),
+        float(item["worst_drop_pct"]) if item["passed"] else math.inf,
+    ))
+    columns = (
+        "stage_d_rank", "airfoil_name", "dat_filename", "best_re", "best_opt_alpha",
+        "best_cl_cd", "cl_cd_at_best", "cl_cd_minus3", "cl_cd_plus3",
+        "drop_minus3_pct", "drop_plus3_pct", "worst_drop_pct", "passed", "flags",
+    )
+    with (output_dir / STAGE_D_RANKING_NAME).open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
+        writer.writeheader()
+        for index, result in enumerate(ranked, 1):
+            row = dict(result)
+            row["stage_d_rank"] = index
+            row["flags"] = ";".join(str(flag) for flag in result["flags"])
+            writer.writerow(row)
+    passing = [item for item in ranked if item["passed"]]
+    retained = passing[:math.ceil(len(passing) * args.stage_d_keep_pct / 100.0)]
+    shortlist_output = output_dir / STAGE_D_SHORTLIST_NAME
+    temporary_shortlist = shortlist_output.with_suffix(".tmp")
+    with temporary_shortlist.open("w", encoding="utf-8", newline="\n") as handle:
+        for item in retained:
+            handle.write(str(item["dat_filename"]) + "\n")
+    temporary_shortlist.replace(shortlist_output)
+    cutoff = "{:.4f}".format(float(retained[-1]["worst_drop_pct"])) if retained else "none"
+    print("[Stage D] Shortlisted {} airfoils | keep={}% | cutoff worst_drop_pct={} | {}".format(
+        len(retained), args.stage_d_keep_pct, cutoff, shortlist_output
+    ), flush=True)
+
+
+def run_stage_e_prefilter(
+    members: Members,
+    shortlist_path: Path,
+    xfoil_path: Path,
+    args: argparse.Namespace,
+    output_dir: Path,
+    cache: Optional[PolarCache] = None,
+) -> None:
+    """Rank the Stage D shortlist by maximum CL across seven Reynolds polars."""
+    if not shortlist_path.is_file():
+        raise FileNotFoundError("Stage E shortlist not found: {}".format(shortlist_path))
+    shortlist = {
+        line.strip()
+        for line in shortlist_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    }
+    selected = [(name, data) for name, data in members if name in shortlist]
+    for name in sorted(shortlist - {name for name, _ in selected}):
+        report_issue(output_dir, "WARN: Stage E shortlist member not found in selected ZIP inputs: {}".format(name))
+
+    checkpoint_path = output_dir / STAGE_E_CHECKPOINT_NAME
+    previous = {} if args.no_resume else read_checkpoint(checkpoint_path)
+    results: Dict[str, Result] = {name: previous[name] for name, _ in selected if name in previous}
+    initial_count = len(results)
+    pending = [(name, data) for name, data in selected if name not in results]
+    remaining = {name: len(STAGE_B_RE_VALUES) for name, _ in pending}
+    partial: Dict[str, Result] = {}
+    timeouts = sum(count_timeout_errors(result) for result in results.values())
+    errors = sum(has_airfoil_error(result) for result in results.values())
+    start = time.monotonic()
+    mode = "w" if args.no_resume else "a"
+
+    with checkpoint_path.open(mode, encoding="utf-8") as checkpoint, \
+            (output_dir / ERROR_LOG_NAME).open("a", encoding="utf-8") as log:
+        for name, reynolds, records, flags, diagnostic in iter_re_results(
+            pending, STAGE_B_RE_VALUES, xfoil_path, args.timeout, args.workers, cache
+        ):
+            if name not in partial:
+                result: Result = {
+                    "dat_filename": name,
+                    "airfoil_name": Path(name).stem,
+                    "max_cl": None,
+                    "max_cl_re": None,
+                    "max_cl_alpha": None,
+                    "flags": [],
+                }
+                for value in STAGE_B_RE_VALUES:
+                    result["max_cl_{}".format(value)] = None
+                    result["max_cl_alpha_{}".format(value)] = None
+                    result["converged_{}".format(value)] = False
+                partial[name] = result
+
+            result = partial[name]
+            point_flags = list(flags)
+            if records:
+                # Sorted angles and strict comparisons give the lower alpha on ties.
+                peak_key = max(sorted(records), key=lambda key: records[key][1])
+                alpha, max_cl, _ = records[peak_key]
+                result["max_cl_{}".format(reynolds)] = max_cl
+                result["max_cl_alpha_{}".format(reynolds)] = alpha
+                result["converged_{}".format(reynolds)] = True
+                current_max = result["max_cl"]
+                current_re = result["max_cl_re"]
+                if current_max is None or max_cl > float(current_max) or (
+                    max_cl == float(current_max) and current_re is not None and reynolds < int(current_re)
+                ):
+                    result["max_cl"] = max_cl
+                    result["max_cl_re"] = reynolds
+                    result["max_cl_alpha"] = alpha
+            else:
+                point_flags.append("MISSING_RE_{}".format(reynolds))
+            result["flags"] = list(result["flags"]) + point_flags
+            if diagnostic:
+                append_error_log(log, name, ["{} {}".format(name, diagnostic)])
+            if point_flags:
+                append_error_log(log, name, [
+                    "{} STAGE_E_FLAGS: {}".format(name, ";".join(sorted(set(point_flags))))
+                ])
+
+            remaining[name] -= 1
+            if remaining[name] != 0:
+                continue
+            max_cl_value = result["max_cl"]
+            result["eligible"] = max_cl_value is not None and float(max_cl_value) > 0.0
+            result["flags"] = sorted(set(str(flag) for flag in result["flags"]))
+            append_checkpoint(checkpoint, result)
+            results[name] = result
+            del partial[name]
+            timeouts += count_timeout_errors(result)
+            errors += has_airfoil_error(result)
+            elapsed = time.monotonic() - start
+            newly_completed = len(results) - initial_count
+            rate = newly_completed / elapsed if elapsed > 0.0 else 0.0
+            eta = (len(selected) - len(results)) / rate if rate > 0.0 else 0.0
+            status = (
+                "max_cl={:.4f} at Re={} alpha={}".format(
+                    float(max_cl_value), result["max_cl_re"], result["max_cl_alpha"]
+                ) if max_cl_value is not None else "no converged polars"
+            )
+            print("[Stage E] {} | {}/{} completed | {} | elapsed {:.1f}s | "
+                  "ETA {:.1f}s | timeouts={} | errors={}".format(
+                      name, len(results), len(selected), status, elapsed, eta, timeouts, errors
+                  ), flush=True)
+
+    ranked = [results[name] for name, _ in selected if name in results]
+    ranked.sort(
+        key=lambda item: (
+            bool(item["eligible"]),
+            float(item["max_cl"]) if item["max_cl"] is not None else -math.inf,
+        ),
+        reverse=True,
+    )
+    columns = ["stage_e_rank", "airfoil_name", "dat_filename", "max_cl", "max_cl_re", "max_cl_alpha"]
+    for reynolds in STAGE_B_RE_VALUES:
+        columns.extend((
+            "max_cl_{}".format(reynolds),
+            "max_cl_alpha_{}".format(reynolds),
+            "converged_{}".format(reynolds),
+        ))
+    columns.extend(("eligible", "flags"))
+    with (output_dir / STAGE_E_RANKING_NAME).open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
+        writer.writeheader()
+        for index, result in enumerate(ranked, 1):
+            row = dict(result)
+            row["stage_e_rank"] = index
+            row["flags"] = ";".join(str(flag) for flag in result["flags"])
+            writer.writerow(row)
+    passing = [item for item in ranked if item["eligible"]]
+    retained = passing[:math.ceil(len(passing) * args.stage_e_keep_pct / 100.0)]
+    shortlist_output = output_dir / STAGE_E_SHORTLIST_NAME
+    temporary_shortlist = shortlist_output.with_suffix(".tmp")
+    with temporary_shortlist.open("w", encoding="utf-8", newline="\n") as handle:
+        for item in retained:
+            handle.write(str(item["dat_filename"]) + "\n")
+    temporary_shortlist.replace(shortlist_output)
+    cutoff = "{:.4f}".format(float(retained[-1]["max_cl"])) if retained else "none"
+    print("[Stage E] Shortlisted {} airfoils | keep={}% | cutoff max_cl={} | {}".format(
+        len(retained), args.stage_e_keep_pct, cutoff, shortlist_output
+    ), flush=True)
+
+
 def run_stage2_ranking(
     members: Members,
     shortlist_path: Path,
@@ -1737,9 +2511,9 @@ def main() -> int:
 
     Edge Cases
     ----------
-    Every run receives a unique output directory. Stage 2-only runs use an
-    explicit shortlist or the latest generated Stage 1 shortlist. A nonzero
-    return also signals a failed or mismatched top-polar export.
+    Every run receives a unique output directory. Standalone stages use an
+    explicit shortlist or the latest shortlist from their preceding stage.
+    Stage C also requires the Stage B checkpoint beside its input shortlist.
     """
     global LAST_RUN_OUTPUT_DIR
     LAST_RUN_OUTPUT_DIR = None
@@ -1756,26 +2530,46 @@ def main() -> int:
         if xfoil_path is None:
             report_issue(output_dir, "ERROR: xfoil.exe was not found beside the script or on PATH")
             return 1
-        if args.stage == "2":
-            shortlist_path = args.shortlist or find_latest_shortlist(SCRIPT_DIR)
+
+        if args.stage in ("2", "B", "C", "D", "E"):
+            stage_name = "Stage 2" if args.stage == "2" else "Stage " + args.stage
+            if args.stage == "E":
+                latest = find_latest_stage_d_shortlist
+            elif args.stage == "D":
+                latest = find_latest_stage_c_shortlist
+            elif args.stage == "C":
+                latest = find_latest_stage_b_shortlist
+            else:
+                latest = find_latest_shortlist
+            shortlist_path = args.shortlist or latest(SCRIPT_DIR)
             if shortlist_path is None:
-                report_issue(output_dir, "ERROR: Stage 2 shortlist not found; run Stage 1 or pass --shortlist")
+                predecessor = {"C": "Stage B", "D": "Stage C", "E": "Stage D"}.get(args.stage, "Stage 1")
+                report_issue(
+                    output_dir,
+                    "ERROR: {} shortlist not found; run {} or pass --shortlist".format(
+                        stage_name, predecessor
+                    ),
+                )
                 return 1
             if not shortlist_path.is_file():
-                report_issue(output_dir, "ERROR: Stage 2 shortlist not found: {}".format(shortlist_path))
+                report_issue(
+                    output_dir,
+                    "ERROR: {} shortlist not found: {}".format(stage_name, shortlist_path),
+                )
                 return 1
         else:
-            shortlist_path = args.shortlist or output_dir / STAGE1_SHORTLIST_NAME
+            # Stage B in a combined run must consume this run's Stage 1 output.
+            shortlist_path = output_dir / STAGE1_SHORTLIST_NAME
 
         # Each run writes diagnostics only into its own output directory.
         members: List[Tuple[str, bytes]] = []
         with (output_dir / ERROR_LOG_NAME).open("w", encoding="utf-8") as log:
-            # The ZIP limit is applied before the Stage 2 shortlist is loaded.
-            if args.stage == "2" and args.limit is not None:
+            # The ZIP limit is applied before a standalone shortlist is loaded.
+            if args.stage in ("2", "B", "C", "D", "E") and args.limit is not None:
                 warning = (
-                    "WARN: --stage 2 with --limit={} limits ZIP members before shortlist filtering; "
+                    "WARN: --stage {} with --limit={} limits ZIP members before shortlist filtering; "
                     "shortlisted airfoils beyond the first {} readable entries may be excluded."
-                ).format(args.limit, args.limit)
+                ).format(args.stage, args.limit, args.limit)
                 print(warning, file=sys.stderr, flush=True)
                 log.write(warning + "\n")
                 log.flush()
@@ -1800,15 +2594,27 @@ def main() -> int:
             SCRIPT_DIR / CACHE_DB_NAME, xfoil_path
         )
         with cache_context as cache:
-            # A combined run writes its shortlist before Stage 2 reads it.
-            if args.stage in ("1", "both"):
+            # A combined run passes each newly written shortlist to the next stage.
+            combined = args.stage in ("all", "both")
+            if args.stage == "1" or combined:
                 run_stage1_prefilter(members, xfoil_path, args, output_dir, cache)
-            if args.stage in ("2", "both"):
+            if args.stage == "2":
                 if not run_stage2_ranking(
                     members, shortlist_path, zip_path, xfoil_path, args, output_dir, cache
                 ):
                     return 1
-    except (OSError, sqlite3.Error, zipfile.BadZipFile) as exc:
+            if args.stage == "B" or combined:
+                run_stage_b_prefilter(members, shortlist_path, xfoil_path, args, output_dir, cache)
+            if args.stage == "C" or combined:
+                stage_c_input = shortlist_path if args.stage == "C" else output_dir / STAGE_B_SHORTLIST_NAME
+                run_stage_c_prefilter(members, stage_c_input, xfoil_path, args, output_dir, cache)
+            if args.stage == "D" or combined:
+                stage_d_input = shortlist_path if args.stage == "D" else output_dir / STAGE_C_SHORTLIST_NAME
+                run_stage_d_prefilter(members, stage_d_input, xfoil_path, args, output_dir, cache)
+            if args.stage == "E" or combined:
+                stage_e_input = shortlist_path if args.stage == "E" else output_dir / STAGE_D_SHORTLIST_NAME
+                run_stage_e_prefilter(members, stage_e_input, xfoil_path, args, output_dir, cache)
+    except (OSError, ValueError, sqlite3.Error, zipfile.BadZipFile) as exc:
         try:
             report_issue(output_dir, "ERROR: {}".format(exc))
         except OSError as log_exc:
