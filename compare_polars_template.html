@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cached polar comparison</title>
+<style>
+body { font: 15px system-ui, sans-serif; color: #17212b; margin: 1.5rem; }
+.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 480px), 1fr)); gap: 1rem; }
+.chart { border: 1px solid #ccd5de; border-radius: 6px; padding: 0.6rem; }
+.chart h2 { font-size: 1rem; margin: 0.2rem; }
+svg { width: 100%; height: auto; }
+svg text { font-size: 11px; fill: #34495e; }
+.grid { stroke: #e2e8ef; stroke-width: 1; }
+.series { fill: none; stroke-width: 2; }
+.controls { columns: 2 28rem; list-style: none; padding: 0; }
+.controls li { break-inside: avoid; padding: 0.2rem; overflow-wrap: anywhere; }
+.swatch { display: inline-block; width: 1rem; height: 0.4rem; margin-right: 0.3rem; }
+table { border-collapse: collapse; width: 100%; }
+th, td { padding: 0.35rem; border: 1px solid #d5dde5; text-align: left; }
+.scroll { overflow-x: auto; }
+button, select { margin: 0.3rem; padding: 0.3rem; }
+</style>
+</head>
+<body>
+<h1>Cached polar comparison</h1>
+<p id="source"></p>
+<p>Standard cached polars only; no XFOIL runs. Curves and maxima use accepted,
+sampled points, not interpolated values. Missing points and truncated sweeps can
+hide the true peak or stall. Gaps are not connected. These plots do not establish
+printability, structural strength, or camber.</p>
+<p><label>Reynolds number: <select id="reynolds"></select></label>
+<button id="show-all" type="button">Show all</button>
+<button id="hide-all" type="button">Hide all</button></p>
+<div class="charts">
+<section class="chart"><h2>CL/CD vs angle</h2><svg id="ratio" role="img" aria-label="CL/CD vs angle"></svg></section>
+<section class="chart"><h2>CL vs angle</h2><svg id="lift" role="img" aria-label="CL vs angle"></svg></section>
+<section class="chart"><h2>CD vs angle</h2><svg id="drag" role="img" aria-label="CD vs angle"></svg></section>
+<section class="chart"><h2>Drag polar</h2><svg id="polar" role="img" aria-label="CL vs CD"></svg></section>
+<section class="chart"><h2>Peak CL/CD vs Reynolds number</h2><svg id="peak" role="img" aria-label="Peak CL/CD vs Reynolds number"></svg></section>
+<section class="chart"><h2>Maximum CL vs Reynolds number</h2><svg id="max-lift" role="img" aria-label="Maximum CL vs Reynolds number"></svg></section>
+</div>
+<h2>Design points at selected Reynolds number</h2>
+<p>Peak CL/CD, its angle and CL, and maximum CL are calculated from available accepted points.</p>
+<div class="scroll"><table>
+<thead><tr><th>Airfoil</th><th>Peak CL/CD</th><th>Peak angle (deg)</th><th>CL at peak</th><th>Maximum CL</th><th>Coverage and flags</th></tr></thead>
+<tbody id="design-points"></tbody></table></div>
+<h2>Airfoils</h2>
+<ul id="foils" class="controls"></ul>
+<script>
+const data = __COMPARISON_DATA__;
+const ns = 'http://www.w3.org/2000/svg';
+const select = document.getElementById('reynolds');
+const foilList = document.getElementById('foils');
+document.getElementById('source').textContent =
+  `Shortlist: ${data.shortlist} | SHA-256: ${data.shortlist_sha256} | ZIP: ${data.archive}`;
+data.reynolds.forEach(re => {
+  const option = document.createElement('option');
+  option.value = re; option.textContent = re.toLocaleString();
+  select.append(option);
+});
+select.value = '50000';
+
+function color(i) { return `hsl(${Math.round(i * 137.508) % 360} 75% 38%)`; }
+let firstAvailable = true;
+data.foils.forEach((foil, i) => {
+  const item = document.createElement('li');
+  const label = document.createElement('label');
+  const box = document.createElement('input');
+  box.type = 'checkbox'; box.dataset.index = i;
+  const available = Object.keys(foil.polars).length > 0;
+  box.disabled = !available;
+  box.checked = available && firstAvailable;
+  if (box.checked) firstAvailable = false;
+  const swatch = document.createElement('span');
+  swatch.className = 'swatch'; swatch.style.background = color(i);
+  const missing = Object.entries(foil.problems).map(([re, problem]) => `${re}: ${problem}`).join('; ');
+  label.append(box, swatch, document.createTextNode(foil.name + (missing ? ` — ${missing}` : '')));
+  item.append(label); foilList.append(item);
+  box.addEventListener('change', redraw);
+});
+const boxes = Array.from(foilList.querySelectorAll('input'));
+document.getElementById('show-all').addEventListener('click', () => {
+  boxes.forEach(box => { if (!box.disabled) box.checked = true; }); redraw();
+});
+document.getElementById('hide-all').addEventListener('click', () => {
+  boxes.forEach(box => { box.checked = false; }); redraw();
+});
+select.addEventListener('change', redraw);
+
+function add(parent, tag, attrs, text) {
+  const el = document.createElementNS(ns, tag);
+  Object.entries(attrs).forEach(([key, value]) => el.setAttribute(key, value));
+  if (text !== undefined) el.textContent = text;
+  parent.append(el);
+}
+function fmt(x) { return Number(Number(x).toPrecision(4)).toString(); }
+function draw(id, series, xLabel, yLabel) {
+  const svg = document.getElementById(id);
+  svg.replaceChildren(); svg.setAttribute('viewBox', '0 0 540 310');
+  const points = series.flatMap(s => s.points.filter(p => p !== null));
+  if (!points.length) {
+    add(svg, 'text', {x: 270, y: 145, 'text-anchor': 'middle'}, 'No selected data');
+    return;
+  }
+  let xmin = Infinity, xmax = -Infinity, ymin = Infinity, ymax = -Infinity;
+  points.forEach(([x, y]) => {
+    xmin = Math.min(xmin, x); xmax = Math.max(xmax, x);
+    ymin = Math.min(ymin, y); ymax = Math.max(ymax, y);
+  });
+  const xpad = (xmax - xmin || Math.max(1, Math.abs(xmin))) * 0.05;
+  const ypad = (ymax - ymin || Math.max(1, Math.abs(ymin))) * 0.07;
+  xmin -= xpad; xmax += xpad; ymin -= ypad; ymax += ypad;
+  const px = x => 65 + 455 * (x - xmin) / (xmax - xmin);
+  const py = y => 260 - 235 * (y - ymin) / (ymax - ymin);
+  for (let i = 0; i <= 4; i++) {
+    const x = xmin + (xmax - xmin) * i / 4, y = ymin + (ymax - ymin) * i / 4;
+    add(svg, 'line', {x1: px(x), y1: 25, x2: px(x), y2: 260, class: 'grid'});
+    add(svg, 'line', {x1: 65, y1: py(y), x2: 520, y2: py(y), class: 'grid'});
+    add(svg, 'text', {x: px(x), y: 278, 'text-anchor': 'middle'}, fmt(x));
+    add(svg, 'text', {x: 58, y: py(y) + 4, 'text-anchor': 'end'}, fmt(y));
+  }
+  add(svg, 'text', {x: 292, y: 302, 'text-anchor': 'middle'}, xLabel);
+  add(svg, 'text', {x: 14, y: 145, transform: 'rotate(-90 14 145)', 'text-anchor': 'middle'}, yLabel);
+  series.forEach(s => {
+    let segment = [];
+    function flush() {
+      if (segment.length > 1)
+        add(svg, 'polyline', {points: segment.map(p => `${px(p[0])},${py(p[1])}`).join(' '),
+                              stroke: s.color, class: 'series'});
+      if (segment.length === 1)
+        add(svg, 'circle', {cx: px(segment[0][0]), cy: py(segment[0][1]), r: 3, fill: s.color});
+      segment = [];
+    }
+    s.points.forEach(point => { if (point === null) flush(); else segment.push(point); });
+    flush();
+  });
+}
+function angularPoints(polar, xIndex, yIndex) {
+  const points = [];
+  let last = null;
+  polar.points.forEach(row => {
+    if (last !== null && row[0] - last > 0.51) points.push(null);
+    points.push([xIndex === -1 ? row[1] / row[2] : row[xIndex],
+                 yIndex === -1 ? row[1] / row[2] : row[yIndex]]);
+    last = row[0];
+  });
+  return points;
+}
+function redraw() {
+  const re = select.value;
+  const chosen = boxes.filter(box => box.checked && !box.disabled).map(box => Number(box.dataset.index));
+  const charts = {ratio: [], lift: [], drag: [], polar: [], peak: [], maxLift: []};
+  const table = document.getElementById('design-points'); table.replaceChildren();
+  chosen.forEach(i => {
+    const foil = data.foils[i], polar = foil.polars[re], lineColor = color(i);
+    const tr = document.createElement('tr');
+    let cells;
+    if (polar) {
+      charts.ratio.push({color: lineColor, points: angularPoints(polar, 0, -1)});
+      charts.lift.push({color: lineColor, points: angularPoints(polar, 0, 1)});
+      charts.drag.push({color: lineColor, points: angularPoints(polar, 0, 2)});
+      charts.polar.push({color: lineColor, points: angularPoints(polar, 2, 1)});
+      const angles = polar.points.map(p => p[0]);
+      const gaps = angles.filter((angle, j) => j && angle - angles[j - 1] > 0.51).length;
+      const coverage = `${angles[0]}° to ${angles[angles.length - 1]}°; ${gaps} gap(s)` +
+                       (polar.flags.length ? `; ${polar.flags.join('; ')}` : '');
+      cells = [foil.name, fmt(polar.peak_ratio), fmt(polar.peak_alpha), fmt(polar.peak_cl),
+               fmt(polar.max_cl), coverage];
+    } else {
+      cells = [foil.name, '—', '—', '—', '—', foil.problems[re] || 'No cached data'];
+    }
+    cells.forEach(value => { const td = document.createElement('td'); td.textContent = value; tr.append(td); });
+    table.append(tr);
+    charts.peak.push({color: lineColor, points: data.reynolds.map(value =>
+      foil.polars[value] ? [value, foil.polars[value].peak_ratio] : null)});
+    charts.maxLift.push({color: lineColor, points: data.reynolds.map(value =>
+      foil.polars[value] ? [value, foil.polars[value].max_cl] : null)});
+  });
+  draw('ratio', charts.ratio, 'Angle of attack (deg)', 'CL/CD');
+  draw('lift', charts.lift, 'Angle of attack (deg)', 'CL');
+  draw('drag', charts.drag, 'Angle of attack (deg)', 'CD');
+  draw('polar', charts.polar, 'CD', 'CL');
+  draw('peak', charts.peak, 'Reynolds number', 'Peak CL/CD');
+  draw('max-lift', charts.maxLift, 'Reynolds number', 'Maximum CL');
+}
+redraw();
+</script>
+</body>
+</html>

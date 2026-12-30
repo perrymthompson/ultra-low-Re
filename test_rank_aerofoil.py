@@ -524,6 +524,66 @@ class ScoreTests(unittest.TestCase):
             self.assertIn("a.dat: invalid Stage F passed value", errors.getvalue())
 
 
+class ScoreFTests(unittest.TestCase):
+    def test_filters_latest_score_without_changing_scores_or_ranks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runs = root / rank.RUNS_DIR_NAME
+            for name in ("older", "newer"):
+                source = runs / name
+                source.mkdir(parents=True)
+                (source / rank.SCORE_SHORTLIST_NAME).write_text("a.dat\n", encoding="utf-8")
+                (source / rank.ERROR_LOG_NAME).write_text("score log\n", encoding="utf-8")
+                with (source / rank.SCORE_RANKING_NAME).open("w", newline="", encoding="utf-8") as handle:
+                    writer = csv.writer(handle)
+                    writer.writerow(["rank", "dat_filename", "total_score", "stage_f_passed", "extra"])
+                    if name == "older":
+                        writer.writerow(["1", "old.dat", "1.0", "True", "old"])
+                    else:
+                        writer.writerows([
+                            ["1", "a.dat", "0.99", "False", "failed"],
+                            ["2", "b.dat", "0.75", "True", "keep"],
+                            ["3", "c.dat", "0.6", "unknown", "unknown"],
+                            ["4", "d.dat", "0.25", "True", "keep too"],
+                            ["5", "e.dat", "0.1"],
+                        ])
+            os.utime(runs / "older" / rank.SCORE_SHORTLIST_NAME, (1, 1))
+            source_csv = runs / "newer" / rank.SCORE_RANKING_NAME
+            before = source_csv.read_bytes()
+            errors = io.StringIO()
+            with patch.object(rank, "SCRIPT_DIR", root), \
+                    patch.object(sys, "argv", ["rank_aerofoil.py", "--stage", "score-f"]), \
+                    patch.object(rank, "resolve_xfoil", side_effect=AssertionError("XFOIL not needed")), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors):
+                self.assertEqual(rank.main(), 0)
+            output = latest_run_dir(root)
+            with (output / rank.SCORE_F_RANKING_NAME).open(newline="", encoding="utf-8") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual(
+                [(row["rank"], row["dat_filename"], row["total_score"], row["extra"]) for row in rows],
+                [("2", "b.dat", "0.75", "keep"), ("4", "d.dat", "0.25", "keep too")],
+            )
+            self.assertEqual((output / rank.SCORE_F_SHORTLIST_NAME).read_text().splitlines(), ["b.dat", "d.dat"])
+            self.assertIn("c.dat", errors.getvalue())
+            self.assertIn("e.dat", errors.getvalue())
+            self.assertIn(str(source_csv), (output / rank.ERROR_LOG_NAME).read_text(encoding="utf-8"))
+            self.assertEqual(source_csv.read_bytes(), before)
+
+    def test_requires_score_and_rejects_input_overrides(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(rank, "SCRIPT_DIR", root), \
+                    patch.object(sys, "argv", ["rank_aerofoil.py", "--stage", "score-f"]), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(rank.main(), 1)
+            self.assertIn("no complete score run", (latest_run_dir(root) / rank.ERROR_LOG_NAME).read_text())
+            for option in (["--limit", "1"], ["--shortlist", "custom.txt"]):
+                with self.subTest(option=option), patch.object(rank, "SCRIPT_DIR", root), \
+                        patch.object(sys, "argv", ["rank_aerofoil.py", "--stage", "score-f"] + option), \
+                        contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    rank.parse_args()
+
+
 class PlotTests(unittest.TestCase):
     def make_inputs(self, root):
         source = root / "source"
@@ -571,7 +631,10 @@ class PlotTests(unittest.TestCase):
             self.assertIn('data-target="foil-1"', page)
             self.assertIn('id="foil-1" class="foil"', page)
             self.assertIn('second&lt;script&gt;.dat', page)
-            self.assertIn("toggleAttribute('hidden', !box.checked)", page)
+            self.assertIn('data-stage-f-passed="false"', page)
+            self.assertIn('data-stage-f-passed="true"', page)
+            self.assertIn('id="filter-stage-f"', page)
+            self.assertIn("!box.checked || box.closest('li').hidden", page)
             self.assertIn("Stage F False", page)
 
     def test_plot_reports_missing_geometry_without_hiding_score_entry(self):
@@ -598,6 +661,58 @@ class PlotTests(unittest.TestCase):
                 patch.object(sys, "argv", ["rank_aerofoil.py", "--stage", "plot"]), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(rank.main(), 1)
+
+    def test_plot_uses_scorex_shortlist_order_and_source_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            score_dir, _, _ = self.make_inputs(root)
+            scorex_dir = root / "scorex"
+            scorex_dir.mkdir()
+            shutil.copyfile(score_dir / rank.SCORE_RANKING_NAME, scorex_dir / "scorex_rankings.csv")
+            (scorex_dir / "scorex_settings.json").write_text(
+                json.dumps({"source_run": str(root / "source")}), encoding="utf-8"
+            )
+            shortlist = scorex_dir / "scorex_shortlist.txt"
+            shortlist.write_text("second<script>.dat\nfirst.dat\n", encoding="utf-8")
+            with patch.object(rank, "SCRIPT_DIR", root), \
+                    patch.object(sys, "argv", ["rank_aerofoil.py", "--stage", "plot", "--shortlist", str(shortlist)]), \
+                    patch.object(rank, "resolve_xfoil", side_effect=AssertionError("XFOIL not needed")), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(rank.main(), 0)
+            page = (latest_run_dir(root) / rank.PLOT_NAME).read_text(encoding="utf-8")
+            self.assertIn(str((scorex_dir / "scorex_rankings.csv").resolve()), page)
+            self.assertIn(str(shortlist.resolve()).replace("<", "&lt;").replace(">", "&gt;"), page)
+            self.assertLess(page.index("#2 second&lt;script&gt;.dat"), page.index("#1 first.dat"))
+            self.assertIn('points="20,-0 10,-2 0,-0 10,2 20,-0"', page)
+            self.assertIn('data-stage-f-passed="true"', page)
+            self.assertIn('data-stage-f-passed="false"', page)
+
+    def test_scorex_plot_rejects_unmatched_names_and_reports_missing_stage_f(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            score_dir, _, _ = self.make_inputs(root)
+            scorex_dir = root / "scorex"
+            scorex_dir.mkdir()
+            score_path = scorex_dir / "scorex_rankings.csv"
+            shutil.copyfile(score_dir / rank.SCORE_RANKING_NAME, score_path)
+            with score_path.open("a", newline="", encoding="utf-8") as handle:
+                csv.writer(handle).writerow(["3", "no-stage-f.dat", "0.1", "unknown"])
+            (scorex_dir / "scorex_settings.json").write_text(
+                json.dumps({"source_run": str(root / "source")}), encoding="utf-8"
+            )
+            shortlist = scorex_dir / "scorex_shortlist.txt"
+            output = root / "plot"
+            output.mkdir()
+            shortlist.write_text("not-scored.dat\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "not-scored.dat"):
+                rank.run_plot_stage(score_path, root / rank.ZIP_NAME, output, None, shortlist)
+            shortlist.write_text("no-stage-f.dat\n", encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                self.assertFalse(rank.run_plot_stage(score_path, root / rank.ZIP_NAME, output, None, shortlist))
+            page = (output / rank.PLOT_NAME).read_text(encoding="utf-8")
+            self.assertIn("no-stage-f.dat", page)
+            self.assertIn("Stage F has 0 matching rows", page)
+            self.assertIn('type="checkbox" disabled', page)
 
 
 class MainTests(unittest.TestCase):

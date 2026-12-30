@@ -46,10 +46,14 @@ Inputs
 
 Options and resume behavior
 ---------------------------
---stage chooses 1, B, C, D, E, F, score, plot, or all (default). --stage all runs Stage 1,
+--stage chooses 1, B, C, D, E, F, score, scorex, score-f, plot, or all (default). --stage all runs Stage 1,
 B, C, D, E, and F; --stage both is an alias for all. --stage score scores the
 latest complete combined run without XFOIL. --stage plot creates an interactive
-HTML geometry overlay from the latest complete score output. --stage1-re changes the
+HTML geometry overlay from the latest complete score output. --stage score-f
+filters that score output to Stage F passers without changing scores or ranks.
+--stage scorex independently scores cached polars with user-specified weights
+and Reynolds ranges; it never runs XFOIL.
+--stage1-re changes the
 screening Re (default 50,000), --keep-pct changes the Stage 1 passing-profile
 percentage (default 50), and --stage-b-keep-pct changes Stage B's percentage
 (default 50); --stage-c-keep-pct independently changes Stage C's percentage
@@ -82,6 +86,7 @@ CLI usage
   python rank_aerofoil.py --stage E --stage-e-keep-pct 50
   python rank_aerofoil.py --stage F --tip-chord-mm 15 --min-feature-mm 0.4
   python rank_aerofoil.py --stage score
+  python rank_aerofoil.py --stage score-f
   python rank_aerofoil.py --stage plot
   python rank_aerofoil.py --stage all --timeout 60 --no-resume
 
@@ -170,6 +175,8 @@ STAGE_F_SHORTLIST_NAME = "stage_f_shortlist.txt"
 RANKING_NAME = "airfoil_rankings.csv"
 SCORE_RANKING_NAME = "score_rankings.csv"
 SCORE_SHORTLIST_NAME = "score_shortlist.txt"
+SCORE_F_RANKING_NAME = "score_f_rankings.csv"
+SCORE_F_SHORTLIST_NAME = "score_f_shortlist.txt"
 PLOT_NAME = "score_geometries.html"
 ERROR_LOG_NAME = "run_errors.log"
 CACHE_DB_NAME = "polar_cache.sqlite3"
@@ -1594,7 +1601,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--limit", type=int, default=None, help="Evaluate only the first N airfoils")
     parser.add_argument("--workers", type=int, default=os.cpu_count() or 4, help="Parallel Reynolds task count")
     parser.add_argument("--timeout", type=float, default=60.0, help="Per-Re XFOIL timeout in seconds")
-    parser.add_argument("--stage", choices=("1", "B", "C", "D", "E", "F", "score", "plot", "all", "both"), default="all",
+    parser.add_argument("--stage", choices=("1", "B", "C", "D", "E", "F", "score", "scorex", "score-f", "plot", "all", "both"), default="all",
                         help="Run one stage, score or plot the latest results, or run all stages 1/B/C/D/E/F "
                              "(both is an alias for all)")
     parser.add_argument("--stage1-re", type=int, default=50_000, help="Stage 1 Reynolds number (default: 50000)")
@@ -1633,7 +1640,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--min-feature-mm", type=float, default=0.4,
                         help="Stage F minimum thickness in mm (default: 0.4)")
     parser.add_argument("--shortlist", type=Path, default=None,
-                        help="Input shortlist for standalone Stage B, C, D, E, or F")
+                        help="Input shortlist for standalone Stage B, C, D, E, F, scorex, or a scorex plot")
+    parser.add_argument("--scorex-weights", type=float, nargs=4, metavar=("PEAK", "SUM", "SENSITIVITY", "MAXCL"),
+                        help="Scorex component weights as percentages totaling 100")
+    parser.add_argument("--scorex-peak-re", type=int, nargs=2, metavar=("MIN", "MAX"),
+                        help="Scorex peak CL/CD Re range, inclusive (use equal endpoints for one Re)")
+    parser.add_argument("--scorex-sum-re", type=int, nargs=2, metavar=("MIN", "MAX"),
+                        help="Scorex fixed-angle sum Re range, inclusive")
+    parser.add_argument("--scorex-max-cl-re", type=int, nargs=2, metavar=("MIN", "MAX"),
+                        help="Scorex maximum CL Re range, inclusive")
     parser.add_argument(
         "--no-resume",
         action="store_true",
@@ -1641,10 +1656,36 @@ def parse_args() -> argparse.Namespace:
     )
     args = parser.parse_args()
 
-    if args.stage in ("score", "plot") and (args.shortlist is not None or args.limit is not None):
+    if args.stage == "scorex":
+        if args.limit is not None or args.no_resume:
+            parser.error("--stage scorex does not support --limit or --no-resume")
+        weights = args.scorex_weights
+        if weights is None or any(not math.isfinite(w) or w < 0 or w > 100 for w in weights) or not math.isclose(sum(weights), 100.0, rel_tol=0.0, abs_tol=1e-9):
+            parser.error("--scorex-weights must contain four nonnegative percentages totaling 100")
+        ranges = (
+            ("--scorex-peak-re", args.scorex_peak_re, any(weights[:3])),
+            ("--scorex-sum-re", args.scorex_sum_re, weights[1] > 0),
+            ("--scorex-max-cl-re", args.scorex_max_cl_re, weights[3] > 0),
+        )
+        for option, bounds, required in ranges:
+            if required and bounds is None:
+                parser.error("{} is required for its enabled components".format(option))
+            if bounds is not None and (
+                bounds[0] < STAGE_B_RE_VALUES[0] or bounds[1] > STAGE_B_RE_VALUES[-1]
+                or bounds[0] > bounds[1]
+                or not any(bounds[0] <= value <= bounds[1] for value in STAGE_B_RE_VALUES)
+            ):
+                parser.error("{} must be within 10000-70000 and contain a cached 10000-step Re".format(option))
+    elif any(value is not None for value in (
+        args.scorex_weights, args.scorex_peak_re, args.scorex_sum_re, args.scorex_max_cl_re
+    )):
+        parser.error("--scorex-* options require --stage scorex")
+    if args.stage in ("score", "score-f") and (args.shortlist is not None or args.limit is not None):
         parser.error("--stage {} selects the latest complete run; --shortlist and --limit are not supported".format(
             args.stage
         ))
+    if args.stage == "plot" and args.limit is not None:
+        parser.error("--stage plot does not support --limit")
     if args.limit is not None:
         args.limit = max(0, args.limit)
     if args.workers < 1:
@@ -2841,17 +2882,62 @@ def run_score_stage(source_dir: Path, output_dir: Path) -> None:
     ), flush=True)
 
 
-def run_plot_stage(score_path: Path, zip_path: Path, output_dir: Path, cache: Optional[GeometryCache]) -> bool:
+def run_score_f_stage(score_path: Path, output_dir: Path) -> None:
+    """Keep scored rows that passed Stage F without changing their ranks or scores."""
+    with score_path.open(newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        if not reader.fieldnames or not {"rank", "dat_filename", "total_score"}.issubset(reader.fieldnames):
+            raise ValueError("score ranking is missing required columns: {}".format(score_path))
+        columns = reader.fieldnames
+        retained = []
+        for row in reader:
+            if None in row:
+                raise ValueError("score ranking has extra fields: {}".format(score_path))
+            name = row.get("dat_filename")
+            if not name:
+                raise ValueError("score ranking has a missing airfoil name: {}".format(score_path))
+            status = row.get("stage_f_passed")
+            if status == "True":
+                retained.append(row)
+            elif status != "False":
+                report_issue(output_dir, "WARN: score-f excluded {}: unknown Stage F status {!r}".format(
+                    name, status
+                ))
+    with (output_dir / SCORE_F_RANKING_NAME).open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns)
+        writer.writeheader()
+        writer.writerows(retained)
+    with (output_dir / SCORE_F_SHORTLIST_NAME).open("w", encoding="utf-8", newline="\n") as handle:
+        for row in retained:
+            handle.write(row["dat_filename"] + "\n")
+    append_log_message(output_dir, "Score-F source: {}".format(score_path.resolve()))
+    print("[Score-F] Retained {} geometry passers from {} | {}".format(
+        len(retained), score_path, output_dir / SCORE_F_RANKING_NAME
+    ), flush=True)
+
+
+def run_plot_stage(
+    score_path: Path, zip_path: Path, output_dir: Path, cache: Optional[GeometryCache],
+    shortlist_path: Optional[Path] = None,
+) -> bool:
     """Plot scored geometries using the originating Stage F chord dimensions."""
-    log_path = score_path.parent / ERROR_LOG_NAME
-    sources = [
-        line[len("Scoring source: "):]
-        for line in log_path.read_text(encoding="utf-8").splitlines()
-        if line.startswith("Scoring source: ")
-    ]
-    if len(sources) != 1:
-        raise ValueError("score run must identify exactly one scoring source in {}".format(log_path))
-    stage_f_path = Path(sources[0]) / STAGE_F_RESULTS_NAME
+    if shortlist_path is None:
+        log_path = score_path.parent / ERROR_LOG_NAME
+        sources = [
+            line[len("Scoring source: "):]
+            for line in log_path.read_text(encoding="utf-8").splitlines()
+            if line.startswith("Scoring source: ")
+        ]
+        if len(sources) != 1:
+            raise ValueError("score run must identify exactly one scoring source in {}".format(log_path))
+        source_dir = Path(sources[0])
+    else:
+        settings_path = score_path.parent / "scorex_settings.json"
+        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        if not isinstance(settings, dict) or not isinstance(settings.get("source_run"), str) or not settings["source_run"]:
+            raise ValueError("scorex settings have no valid source_run: {}".format(settings_path))
+        source_dir = Path(settings["source_run"])
+    stage_f_path = source_dir / STAGE_F_RESULTS_NAME
     with stage_f_path.open(newline="", encoding="utf-8") as handle:
         f_rows: Dict[str, List[Dict[str, str]]] = {}
         for row in csv.DictReader(handle):
@@ -2867,6 +2953,25 @@ def run_plot_stage(score_path: Path, zip_path: Path, output_dir: Path, cache: Op
     names = [row.get("dat_filename") for row in scored]
     if any(not name for name in names) or len(set(names)) != len(names):
         raise ValueError("score ranking has missing or duplicate airfoil names: {}".format(score_path))
+
+    shortlist_description = ""
+    if shortlist_path is not None:
+        shortlist_bytes = shortlist_path.read_bytes()
+        shortlist_names = [line.strip() for line in shortlist_bytes.decode("utf-8").splitlines() if line.strip()]
+        if not shortlist_names or len(set(shortlist_names)) != len(shortlist_names):
+            raise ValueError("scorex plot shortlist is empty or contains duplicate names: {}".format(shortlist_path))
+        by_name = {row["dat_filename"]: row for row in scored}
+        missing = [name for name in shortlist_names if name not in by_name]
+        if missing:
+            raise ValueError("scorex shortlist names missing from {}: {}".format(score_path, ", ".join(missing)))
+        scored = [by_name[name] for name in shortlist_names]
+        shortlist_hash = hashlib.sha256(shortlist_bytes).hexdigest()
+        shortlist_description = (
+            '<p>Shortlist source: <a href="{}">{}</a><br>SHA-256: {}</p>'
+        ).format(html.escape(shortlist_path.resolve().as_uri(), quote=True),
+                 html.escape(str(shortlist_path.resolve())), shortlist_hash)
+        append_log_message(output_dir, "Plot shortlist source: {} (SHA-256 {})".format(
+            shortlist_path.resolve(), shortlist_hash))
 
     plots: List[Tuple[Dict[str, str], Optional[List[Tuple[float, float]]], str]] = []
     with zipfile.ZipFile(zip_path, "r") as archive:
@@ -2909,12 +3014,13 @@ def run_plot_stage(score_path: Path, zip_path: Path, output_dir: Path, cache: Op
     first = True
     for index, (row, points, reason) in enumerate(plots):
         color = palette[index % len(palette)]
+        passed = "true" if row.get("stage_f_passed") == "True" else "false"
         label = "#{} {} | score {} | Stage F {}".format(
             row["rank"], row["dat_filename"], row["total_score"], row.get("stage_f_passed", "unknown")
         )
         if points is None:
-            controls.append('<li><label><input type="checkbox" disabled> {} — {}</label></li>'.format(
-                html.escape(label), html.escape(reason)
+            controls.append('<li data-stage-f-passed="{}"><label><input type="checkbox" disabled> {} — {}</label></li>'.format(
+                passed, html.escape(label), html.escape(reason)
             ))
             continue
         point_text = " ".join("{:.12g},{:.12g}".format(x, -y) for x, y in points)
@@ -2924,9 +3030,9 @@ def run_plot_stage(score_path: Path, zip_path: Path, output_dir: Path, cache: Op
             index, point_text, color, hidden
         ))
         controls.append(
-            '<li><label><input type="checkbox" data-target="foil-{}"{}> '
+            '<li data-stage-f-passed="{}"><label><input type="checkbox" data-target="foil-{}"{}> '
             '<span class="swatch" style="background:{}"></span> {}</label></li>'.format(
-                index, checked, color, html.escape(label)
+                passed, index, checked, color, html.escape(label)
             )
         )
         first = False
@@ -2963,23 +3069,35 @@ svg { width: 100%; height: 420px; display: block; }
 .foil { fill: none; stroke-width: 2; vector-effect: non-scaling-stroke; }
 .foil[hidden] { display: none; }
 .axis { stroke: #9caab6; stroke-width: 1; stroke-dasharray: 4 4; vector-effect: non-scaling-stroke; }
-ul { list-style: none; padding: 0; columns: 2 28rem; }
-li { break-inside: avoid; margin: 0.4rem 0; }
+ul { list-style: none; padding: 0; display: grid;
+     grid-template-columns: repeat(auto-fit, minmax(min(100%, 28rem), 1fr));
+     max-height: 16rem; overflow-y: auto; }
+li { margin: 0.4rem 0; overflow-wrap: anywhere; }
 label { cursor: pointer; } input:disabled + span { opacity: 0.5; }
 .swatch { display: inline-block; width: 1.1rem; height: 0.3rem; vertical-align: middle; }
 button { margin-right: 0.5rem; padding: 0.35rem 0.7rem; }
 </style></head><body>
 <h1>Scored airfoil geometries</h1>
 <p>Score source: <a href="__SCORE_URI__">__SCORE_PATH__</a><br>SHA-256: __SCORE_HASH__</p>
+__SHORTLIST_SOURCE__
 <p>Coordinates are in millimetres, using each airfoil's Stage F tip chord.
 Geometry comes from the current ZIP; old runs did not record source geometry hashes.</p>
 <div class="plot">__SVG__<p>Horizontal: chordwise distance (mm); vertical: height (mm). Dashed line: y = 0.</p></div>
 <p><button type="button" id="show-all">Show all</button><button type="button" id="hide-all">Hide all</button></p>
-<ul>__CONTROLS__</ul>
+<p><label><input type="checkbox" id="filter-stage-f"> Show only Stage F passers</label></p>
+<ul tabindex="0" aria-label="Airfoil options">__CONTROLS__</ul>
 <script>
 const boxes = Array.from(document.querySelectorAll('input[data-target]'));
-function update(box) { document.getElementById(box.dataset.target).toggleAttribute('hidden', !box.checked); }
+const filterStageF = document.getElementById('filter-stage-f');
+const items = Array.from(document.querySelectorAll('li[data-stage-f-passed]'));
+function update(box) {
+  document.getElementById(box.dataset.target).toggleAttribute('hidden', !box.checked || box.closest('li').hidden);
+}
 boxes.forEach(box => box.addEventListener('change', () => update(box)));
+filterStageF.addEventListener('change', () => {
+  items.forEach(item => { item.hidden = filterStageF.checked && item.dataset.stageFPassed !== 'true'; });
+  boxes.forEach(update);
+});
 document.getElementById('show-all').addEventListener('click', () => {
   boxes.forEach(box => { box.checked = true; update(box); });
 });
@@ -2990,6 +3108,7 @@ document.getElementById('hide-all').addEventListener('click', () => {
 """
     page = page.replace("__SCORE_URI__", score_uri).replace("__SCORE_PATH__", html.escape(str(score_path.resolve())))
     page = page.replace("__SCORE_HASH__", score_hash).replace("__SVG__", svg).replace("__CONTROLS__", "".join(controls))
+    page = page.replace("__SHORTLIST_SOURCE__", shortlist_description)
     output_path = output_dir / PLOT_NAME
     output_path.write_text(page, encoding="utf-8")
     append_log_message(output_dir, "Plot score source: {} (SHA-256 {})".format(score_path.resolve(), score_hash))
@@ -3155,20 +3274,49 @@ def main() -> int:
                 return 1
             run_score_stage(source_dir, output_dir)
             return 0
-        if args.stage == "plot":
+        if args.stage == "scorex":
+            import scorex
+
+            source_dir = find_latest_complete_run(SCRIPT_DIR)
+            if source_dir is None:
+                report_issue(output_dir, "ERROR: no complete combined Stage 1 through F run found")
+                return 1
+            xfoil_path = resolve_xfoil(SCRIPT_DIR)
+            cache_path = SCRIPT_DIR / CACHE_DB_NAME
+            if xfoil_path is None:
+                raise FileNotFoundError("xfoil.exe is required to identify matching polar cache entries")
+            if not cache_path.is_file():
+                raise FileNotFoundError("polar cache not found: {}".format(cache_path))
+            with PolarCache(cache_path, xfoil_path) as cache:
+                return 0 if scorex.run(source_dir, args.shortlist or source_dir / STAGE_E_SHORTLIST_NAME,
+                                       SCRIPT_DIR / ZIP_NAME, output_dir, cache, args) else 1
+        if args.stage == "score-f":
             shortlist = find_latest_completed_shortlist(
                 SCRIPT_DIR, SCORE_SHORTLIST_NAME, ERROR_LOG_NAME, SCORE_RANKING_NAME
             )
             if shortlist is None:
                 report_issue(output_dir, "ERROR: no complete score run found; run --stage score first")
                 return 1
+            run_score_f_stage(shortlist.parent / SCORE_RANKING_NAME, output_dir)
+            return 0
+        if args.stage == "plot":
+            if args.shortlist is None:
+                shortlist = find_latest_completed_shortlist(
+                    SCRIPT_DIR, SCORE_SHORTLIST_NAME, ERROR_LOG_NAME, SCORE_RANKING_NAME
+                )
+                if shortlist is None:
+                    report_issue(output_dir, "ERROR: no complete score run found; run --stage score first")
+                    return 1
+                score_path = shortlist.parent / SCORE_RANKING_NAME
+            else:
+                score_path = args.shortlist.parent / "scorex_rankings.csv"
             cache_path = SCRIPT_DIR / CACHE_DB_NAME
             cache_context = (
                 GeometryCache(cache_path) if cache_path.is_file() and not args.no_resume else nullcontext(None)
             )
             with cache_context as geometry_cache:
                 return 0 if run_plot_stage(
-                    shortlist.parent / SCORE_RANKING_NAME, SCRIPT_DIR / ZIP_NAME, output_dir, geometry_cache
+                    score_path, SCRIPT_DIR / ZIP_NAME, output_dir, geometry_cache, args.shortlist
                 ) else 1
         zip_path = SCRIPT_DIR / ZIP_NAME
         xfoil_path = resolve_xfoil(SCRIPT_DIR) if args.stage != "F" else None
