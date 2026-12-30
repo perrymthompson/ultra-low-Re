@@ -5,8 +5,8 @@ Purpose
 -------
 Stage 1 runs one polar per .dat member, at Re=50,000 by default. A polar with
 any physically implausible row is rejected as a whole. A profile passes when
-its accepted polar has data and a positive peak CL/CD. All passing profiles
-are shortlisted by default (100%).
+its accepted polar has data and a positive peak CL/CD. The top 50% of passing
+profiles are shortlisted by default.
 
 Stage B runs Re=10,000 through 70,000 for the Stage 1 shortlist. It ranks each
 airfoil by its highest positive CL/CD across the seven Reynolds numbers and
@@ -51,7 +51,7 @@ Options and resume behavior
 B, C, D, E, and F; --stage both is an alias for all. Stage 2 remains available
 with --stage 2. --stage1-re changes the
 screening Re (default 50,000), --keep-pct changes the Stage 1 passing-profile
-percentage (default 100), and --stage-b-keep-pct changes Stage B's percentage
+percentage (default 50), and --stage-b-keep-pct changes Stage B's percentage
 (default 50); --stage-c-keep-pct independently changes Stage C's percentage
 (default 50), and --stage-d-keep-pct and --stage-e-keep-pct change the
 respective Stage D and E percentages (default 50 each).
@@ -63,6 +63,8 @@ Standalone F uses the latest completed Stage E shortlist, without needing XFOIL.
 feeds each newly generated shortlist to the next stage. --workers defaults to the
 logical CPU count (or 4 if unavailable); --timeout defaults to 60 seconds per
 XFOIL process. --limit restricts readable ZIP members.
+Stages B through F preserve the input shortlist order in their CSV and shortlist
+outputs; their stage-specific ranking still determines which profiles advance.
 
 Each invocation writes into its own timestamped directory under runs/. A local
 SQLite cache reuses completed polar results when the airfoil bytes, XFOIL binary,
@@ -1595,8 +1597,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--keep-pct",
         type=float,
-        default=100.0,
-        help="Percentage of passing Stage 1 profiles retained (default: 100)",
+        default=50.0,
+        help="Percentage of passing Stage 1 profiles retained (default: 50)",
     )
     parser.add_argument(
         "--stage-b-keep-pct",
@@ -1851,6 +1853,13 @@ def run_stage1_prefilter(
         len(selected), args.stage1_re, cutoff, shortlist_path), flush=True)
 
 
+def read_ordered_shortlist(shortlist_path: Path) -> List[str]:
+    """Read unique shortlisted names in their original order."""
+    return list(dict.fromkeys(
+        line.strip() for line in shortlist_path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ))
+
+
 def run_stage_b_prefilter(
     members: Members,
     shortlist_path: Path,
@@ -1868,11 +1877,8 @@ def run_stage_b_prefilter(
     if not shortlist_path.is_file():
         raise FileNotFoundError("Stage B shortlist not found: {}".format(shortlist_path))
 
-    shortlist = {
-        line.strip()
-        for line in shortlist_path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    }
+    shortlist_order = read_ordered_shortlist(shortlist_path)
+    shortlist = set(shortlist_order)
     selected = [(name, data) for name, data in members if name in shortlist]
     available_names = {name for name, _ in selected}
     for name in sorted(shortlist - available_names):
@@ -1971,6 +1977,8 @@ def run_stage_b_prefilter(
         key=lambda item: (bool(item.get("eligible")), float(item["best_cl_cd"])),
         reverse=True,
     )
+    ranks = {str(result["dat_filename"]): index for index, result in enumerate(ranked, 1)}
+    ordered_results = [results[name] for name in shortlist_order if name in results]
     columns = ["stage_b_rank", "airfoil_name", "dat_filename", "best_cl_cd",
                "best_re", "best_opt_alpha"]
     for reynolds in STAGE_B_RE_VALUES:
@@ -1984,20 +1992,22 @@ def run_stage_b_prefilter(
     with ranking_path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
         writer.writeheader()
-        for index, result in enumerate(ranked, 1):
+        for result in ordered_results:
             row = dict(result)
-            row["stage_b_rank"] = index
+            row["stage_b_rank"] = ranks[str(result["dat_filename"])]
             row["flags"] = ";".join(str(flag) for flag in result["flags"])
             writer.writerow(row)
 
     eligible = [item for item in ranked if bool(item.get("eligible"))]
     keep_count = math.ceil(len(eligible) * args.stage_b_keep_pct / 100.0)
     retained = eligible[:keep_count]
+    retained_names = {str(item["dat_filename"]) for item in retained}
     stage_b_shortlist = output_dir / STAGE_B_SHORTLIST_NAME
     temporary_shortlist = stage_b_shortlist.with_suffix(".tmp")
     with temporary_shortlist.open("w", encoding="utf-8", newline="\n") as handle:
-        for item in retained:
-            handle.write(str(item["dat_filename"]) + "\n")
+        for name in shortlist_order:
+            if name in retained_names:
+                handle.write(name + "\n")
     temporary_shortlist.replace(stage_b_shortlist)
     cutoff = "{:.4f}".format(float(retained[-1]["best_cl_cd"])) if retained else "none"
     print("[Stage B] Shortlisted {} airfoils | keep={}% | cutoff best_cl_cd={} | {}".format(
@@ -2020,11 +2030,8 @@ def run_stage_c_prefilter(
     if not stage_b_checkpoint.is_file():
         raise FileNotFoundError("Stage B checkpoint not found: {}".format(stage_b_checkpoint))
 
-    shortlist = {
-        line.strip()
-        for line in shortlist_path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    }
+    shortlist_order = read_ordered_shortlist(shortlist_path)
+    shortlist = set(shortlist_order)
     selected = [(name, data) for name, data in members if name in shortlist]
     for name in sorted(shortlist - {name for name, _ in selected}):
         report_issue(output_dir, "WARN: Stage C shortlist member not found in selected ZIP inputs: {}".format(name))
@@ -2105,6 +2112,8 @@ def run_stage_c_prefilter(
 
     ranked = [results[name] for name, _ in selected if name in results]
     ranked.sort(key=lambda item: float(item["sum_cl_cd"]), reverse=True)
+    ranks = {str(result["dat_filename"]): index for index, result in enumerate(ranked, 1)}
+    ordered_results = [results[name] for name in shortlist_order if name in results]
     columns = ["stage_c_rank", "airfoil_name", "dat_filename", "best_opt_alpha",
                "best_re", "best_cl_cd", "sum_cl_cd"]
     columns.extend("cl_cd_{}".format(value) for value in STAGE_B_RE_VALUES)
@@ -2112,19 +2121,21 @@ def run_stage_c_prefilter(
     with (output_dir / STAGE_C_RANKING_NAME).open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
         writer.writeheader()
-        for index, result in enumerate(ranked, 1):
+        for result in ordered_results:
             row = dict(result)
-            row["stage_c_rank"] = index
+            row["stage_c_rank"] = ranks[str(result["dat_filename"])]
             row["flags"] = ";".join(str(flag) for flag in result["flags"])
             writer.writerow(row)
 
     keep_count = math.ceil(len(ranked) * args.stage_c_keep_pct / 100.0)
     retained = ranked[:keep_count]
+    retained_names = {str(item["dat_filename"]) for item in retained}
     shortlist_output = output_dir / STAGE_C_SHORTLIST_NAME
     temporary_shortlist = shortlist_output.with_suffix(".tmp")
     with temporary_shortlist.open("w", encoding="utf-8", newline="\n") as handle:
-        for item in retained:
-            handle.write(str(item["dat_filename"]) + "\n")
+        for name in shortlist_order:
+            if name in retained_names:
+                handle.write(name + "\n")
     temporary_shortlist.replace(shortlist_output)
     cutoff = "{:.4f}".format(float(retained[-1]["sum_cl_cd"])) if retained else "none"
     print("[Stage C] Shortlisted {} airfoils | keep={}% | cutoff sum_cl_cd={} | {}".format(
@@ -2216,11 +2227,8 @@ def run_stage_d_prefilter(
     stage_c_checkpoint = shortlist_path.parent / STAGE_C_CHECKPOINT_NAME
     if not stage_c_checkpoint.is_file():
         raise FileNotFoundError("Stage C checkpoint not found: {}".format(stage_c_checkpoint))
-    shortlist = {
-        line.strip()
-        for line in shortlist_path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    }
+    shortlist_order = read_ordered_shortlist(shortlist_path)
+    shortlist = set(shortlist_order)
     selected = [(name, data) for name, data in members if name in shortlist]
     for name in sorted(shortlist - {name for name, _ in selected}):
         report_issue(output_dir, "WARN: Stage D shortlist member not found in selected ZIP inputs: {}".format(name))
@@ -2312,6 +2320,8 @@ def run_stage_d_prefilter(
         not bool(item["passed"]),
         float(item["worst_drop_pct"]) if item["passed"] else math.inf,
     ))
+    ranks = {str(result["dat_filename"]): index for index, result in enumerate(ranked, 1)}
+    ordered_results = [results[name] for name in shortlist_order if name in results]
     columns = (
         "stage_d_rank", "airfoil_name", "dat_filename", "best_re", "best_opt_alpha",
         "best_cl_cd", "cl_cd_at_best", "cl_cd_minus3", "cl_cd_plus3",
@@ -2320,18 +2330,20 @@ def run_stage_d_prefilter(
     with (output_dir / STAGE_D_RANKING_NAME).open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
         writer.writeheader()
-        for index, result in enumerate(ranked, 1):
+        for result in ordered_results:
             row = dict(result)
-            row["stage_d_rank"] = index
+            row["stage_d_rank"] = ranks[str(result["dat_filename"])]
             row["flags"] = ";".join(str(flag) for flag in result["flags"])
             writer.writerow(row)
     passing = [item for item in ranked if item["passed"]]
     retained = passing[:math.ceil(len(passing) * args.stage_d_keep_pct / 100.0)]
+    retained_names = {str(item["dat_filename"]) for item in retained}
     shortlist_output = output_dir / STAGE_D_SHORTLIST_NAME
     temporary_shortlist = shortlist_output.with_suffix(".tmp")
     with temporary_shortlist.open("w", encoding="utf-8", newline="\n") as handle:
-        for item in retained:
-            handle.write(str(item["dat_filename"]) + "\n")
+        for name in shortlist_order:
+            if name in retained_names:
+                handle.write(name + "\n")
     temporary_shortlist.replace(shortlist_output)
     cutoff = "{:.4f}".format(float(retained[-1]["worst_drop_pct"])) if retained else "none"
     print("[Stage D] Shortlisted {} airfoils | keep={}% | cutoff worst_drop_pct={} | {}".format(
@@ -2350,11 +2362,8 @@ def run_stage_e_prefilter(
     """Rank the Stage D shortlist by maximum CL across seven Reynolds polars."""
     if not shortlist_path.is_file():
         raise FileNotFoundError("Stage E shortlist not found: {}".format(shortlist_path))
-    shortlist = {
-        line.strip()
-        for line in shortlist_path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    }
+    shortlist_order = read_ordered_shortlist(shortlist_path)
+    shortlist = set(shortlist_order)
     selected = [(name, data) for name, data in members if name in shortlist]
     for name in sorted(shortlist - {name for name, _ in selected}):
         report_issue(output_dir, "WARN: Stage E shortlist member not found in selected ZIP inputs: {}".format(name))
@@ -2451,6 +2460,8 @@ def run_stage_e_prefilter(
         ),
         reverse=True,
     )
+    ranks = {str(result["dat_filename"]): index for index, result in enumerate(ranked, 1)}
+    ordered_results = [results[name] for name in shortlist_order if name in results]
     columns = ["stage_e_rank", "airfoil_name", "dat_filename", "max_cl", "max_cl_re", "max_cl_alpha"]
     for reynolds in STAGE_B_RE_VALUES:
         columns.extend((
@@ -2462,18 +2473,20 @@ def run_stage_e_prefilter(
     with (output_dir / STAGE_E_RANKING_NAME).open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
         writer.writeheader()
-        for index, result in enumerate(ranked, 1):
+        for result in ordered_results:
             row = dict(result)
-            row["stage_e_rank"] = index
+            row["stage_e_rank"] = ranks[str(result["dat_filename"])]
             row["flags"] = ";".join(str(flag) for flag in result["flags"])
             writer.writerow(row)
     passing = [item for item in ranked if item["eligible"]]
     retained = passing[:math.ceil(len(passing) * args.stage_e_keep_pct / 100.0)]
+    retained_names = {str(item["dat_filename"]) for item in retained}
     shortlist_output = output_dir / STAGE_E_SHORTLIST_NAME
     temporary_shortlist = shortlist_output.with_suffix(".tmp")
     with temporary_shortlist.open("w", encoding="utf-8", newline="\n") as handle:
-        for item in retained:
-            handle.write(str(item["dat_filename"]) + "\n")
+        for name in shortlist_order:
+            if name in retained_names:
+                handle.write(name + "\n")
     temporary_shortlist.replace(shortlist_output)
     cutoff = "{:.4f}".format(float(retained[-1]["max_cl"])) if retained else "none"
     print("[Stage E] Shortlisted {} airfoils | keep={}% | cutoff max_cl={} | {}".format(
@@ -2580,9 +2593,7 @@ def run_stage_f_filter(
     """Filter the Stage E shortlist by thickness, retaining its original order."""
     if not shortlist_path.is_file():
         raise FileNotFoundError("Stage F shortlist not found: {}".format(shortlist_path))
-    names = list(dict.fromkeys(
-        line.strip() for line in shortlist_path.read_text(encoding="utf-8").splitlines() if line.strip()
-    ))
+    names = read_ordered_shortlist(shortlist_path)
     member_data: Dict[str, bytes] = {}
     duplicate_members = set()
     for name, data in members:

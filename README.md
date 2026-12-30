@@ -28,7 +28,7 @@ Run the tests:
 .\.venv\Scripts\python.exe -m unittest test_rank_aerofoil.py
 ```
 
-Run Stage 1 followed by Stages B, C, D, E and F. Stage 1 defaults to Re=50,000 and keeps 100%
+Run Stage 1 followed by Stages B, C, D, E and F. Stage 1 defaults to Re=50,000 and keeps 50%
 of profiles that produce an accepted polar with positive peak CL/CD. Stage B
 tests the Stage 1 shortlist at Re=10,000 through 70,000, ranks by the highest
 positive CL/CD from those runs, and keeps 50% by default. Stage C ranks the
@@ -50,6 +50,18 @@ Use `--help` for the available options. `--stage1-re` and `--keep-pct` override
 the Stage 1 defaults; `--stage-b-keep-pct`, `--stage-c-keep-pct`,
 `--stage-d-keep-pct`, and `--stage-e-keep-pct` independently override the
 later keep percentages.
+
+Stage 1 orders its results by peak CL/CD at its configured Reynolds number.
+Each later stage selects its survivors using that stage's own metric and keep
+percentage, but writes both its CSV and shortlist in input-shortlist order.
+Thus, combined runs preserve the Stage 1 order among surviving airfoils.
+Stage-specific rank and metric columns still report each stage's own ranking,
+and the CSVs include evaluated profiles that did not advance. Stage F is a
+pass/fail filter and does not assign a performance rank.
+
+Standalone stages preserve the order of the supplied or automatically selected
+shortlist. Older or custom shortlists may not be in Stage 1 order. A ranking
+tie continues to be resolved by ZIP member order, as before.
 
 Stage B allows partial sweeps: a foil is eligible if at least one of the seven
 Re runs has an accepted polar and positive CL/CD. Failed or non-positive Re

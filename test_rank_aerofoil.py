@@ -408,7 +408,7 @@ class MainTests(unittest.TestCase):
         self.assertEqual((args.stage, args.timeout, args.workers, args.stage1_re, args.keep_pct,
                           args.stage_b_keep_pct, args.stage_c_keep_pct, args.stage_d_keep_pct,
                           args.stage_e_keep_pct),
-                         ("all", 60.0, 16, 50000, 100.0, 50.0, 50.0, 50.0, 50.0))
+                         ("all", 60.0, 16, 50000, 50.0, 50.0, 50.0, 50.0, 50.0))
         with patch.object(sys, "argv", [
             "rank_aerofoil.py", "--stage", "B", "--keep-pct", "20", "--stage-b-keep-pct", "35",
         ]):
@@ -632,7 +632,7 @@ class MainTests(unittest.TestCase):
         self.assertIn("could not write argument error to log", errors.getvalue())
         self.assertIn("--timeout must be greater than 0", errors.getvalue())
 
-    def test_default_shortlist_keeps_all_passing_stage1_results(self):
+    def test_default_shortlist_keeps_top_half_of_passing_stage1_results(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             members = [(f"foil{i:02}.dat", b"data") for i in range(13)]
@@ -652,7 +652,7 @@ class MainTests(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()):
                 rank.run_stage1_prefilter(members, root / "xfoil.exe", args, root)
             self.assertEqual((root / rank.STAGE1_SHORTLIST_NAME).read_text().splitlines(),
-                             ["foil{:02}.dat".format(index) for index in range(11)])
+                             ["foil{:02}.dat".format(index) for index in range(6)])
             with (root / rank.STAGE1_RANKING_NAME).open(newline="", encoding="utf-8") as handle:
                 first = next(csv.DictReader(handle))
             self.assertEqual((first["stage1_re"], first["max_cl_cd"]), ("50000", "100.0"))
@@ -796,12 +796,13 @@ class MainTests(unittest.TestCase):
             self.assertEqual((root / rank.STAGE_B_SHORTLIST_NAME).read_text().splitlines(), ["b.dat"])
             with (root / rank.STAGE_B_RANKING_NAME).open(newline="", encoding="utf-8") as handle:
                 rows = list(csv.DictReader(handle))
-            self.assertEqual([row["dat_filename"] for row in rows], ["b.dat", "a.dat"])
-            self.assertEqual((rows[0]["best_cl_cd"], rows[0]["best_re"]), ("200.0", "20000"))
-            self.assertEqual((rows[0]["max_cl_cd_10000"], rows[0]["max_cl_cd_20000"]), ("50.0", "200.0"))
-            self.assertEqual(rows[0]["converged_30000"], "False")
-            self.assertEqual(rows[1]["converged_20000"], "False")
-            self.assertEqual(rows[0]["eligible"], "True")
+            self.assertEqual([row["dat_filename"] for row in rows], ["a.dat", "b.dat"])
+            self.assertEqual([row["stage_b_rank"] for row in rows], ["2", "1"])
+            self.assertEqual((rows[1]["best_cl_cd"], rows[1]["best_re"]), ("200.0", "20000"))
+            self.assertEqual((rows[1]["max_cl_cd_10000"], rows[1]["max_cl_cd_20000"]), ("50.0", "200.0"))
+            self.assertEqual(rows[1]["converged_30000"], "False")
+            self.assertEqual(rows[0]["converged_20000"], "False")
+            self.assertEqual(rows[1]["eligible"], "True")
             checkpoint = [
                 json.loads(line)
                 for line in (root / rank.STAGE_B_CHECKPOINT_NAME).read_text(encoding="utf-8").splitlines()
@@ -809,12 +810,30 @@ class MainTests(unittest.TestCase):
             self.assertEqual({item["dat_filename"] for item in checkpoint}, {"a.dat", "b.dat"})
             self.assertIn("TIMEOUT_RE_20000", (root / rank.ERROR_LOG_NAME).read_text(encoding="utf-8"))
 
+    def test_stage_b_preserves_input_order_without_changing_tie_selection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            members = [(name + ".dat", name.encode("ascii")) for name in "abc"]
+            shortlist = root / "input.txt"
+            shortlist.write_text("c.dat\nb.dat\na.dat\nc.dat\nmissing.dat\n", encoding="utf-8")
+            args = SimpleNamespace(no_resume=True, stage_b_keep_pct=50.0, timeout=1.0, workers=1)
+            records = {0.0: (0.0, 1.0, 0.1)}
+            with patch.object(rank, "STAGE_B_RE_VALUES", (50000,)), \
+                    patch.object(rank, "execute_polar", return_value=(records, [], "")), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rank.run_stage_b_prefilter(members, shortlist, root / "xfoil.exe", args, root)
+            with (root / rank.STAGE_B_RANKING_NAME).open(newline="", encoding="utf-8") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual([row["dat_filename"] for row in rows], ["c.dat", "b.dat", "a.dat"])
+            self.assertEqual([row["stage_b_rank"] for row in rows], ["3", "2", "1"])
+            self.assertEqual((root / rank.STAGE_B_SHORTLIST_NAME).read_text().splitlines(), ["b.dat", "a.dat"])
+
     def test_stage_c_sums_at_stage_b_angle_and_ranks_partial_sweeps(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             members = [("a.dat", b"a"), ("b.dat", b"b"), ("c.dat", b"c"), ("other.dat", b"other")]
             shortlist = root / rank.STAGE_B_SHORTLIST_NAME
-            shortlist.write_text("a.dat\nb.dat\nc.dat\n", encoding="utf-8")
+            shortlist.write_text("c.dat\na.dat\nb.dat\n", encoding="utf-8")
             with (root / rank.STAGE_B_CHECKPOINT_NAME).open("w", encoding="utf-8") as handle:
                 for name, alpha in (("a.dat", 2.0), ("b.dat", 1.0), ("c.dat", 3.0)):
                     handle.write(json.dumps({"dat_filename": name, "best_opt_alpha": alpha}) + "\n")
@@ -842,14 +861,15 @@ class MainTests(unittest.TestCase):
             })
             with (root / rank.STAGE_C_RANKING_NAME).open(newline="", encoding="utf-8") as handle:
                 rows = list(csv.DictReader(handle))
-            self.assertEqual([row["dat_filename"] for row in rows], ["b.dat", "a.dat", "c.dat"])
-            self.assertEqual([float(row["sum_cl_cd"]) for row in rows], [35.0, 21.0, -7.0])
+            self.assertEqual([row["dat_filename"] for row in rows], ["c.dat", "a.dat", "b.dat"])
+            self.assertEqual([row["stage_c_rank"] for row in rows], ["3", "2", "1"])
+            self.assertEqual([float(row["sum_cl_cd"]) for row in rows], [-7.0, 21.0, 35.0])
             self.assertEqual((rows[1]["best_opt_alpha"], rows[1]["cl_cd_30000"], rows[1]["cl_cd_40000"]),
                              ("2.0", "0.0", "0.0"))
             self.assertIn("MISSING_ALPHA_RE_30000", rows[1]["flags"])
             self.assertIn("MISSING_ALPHA_RE_40000", rows[1]["flags"])
             self.assertIn("TIMEOUT_RE_30000", (root / rank.ERROR_LOG_NAME).read_text(encoding="utf-8"))
-            self.assertEqual((root / rank.STAGE_C_SHORTLIST_NAME).read_text().splitlines(), ["b.dat", "a.dat"])
+            self.assertEqual((root / rank.STAGE_C_SHORTLIST_NAME).read_text().splitlines(), ["a.dat", "b.dat"])
             self.assertEqual(len((root / rank.STAGE_C_CHECKPOINT_NAME).read_text().splitlines()), 3)
 
     def test_stage_c_reuses_cache_and_reruns_missing_polar(self):
@@ -928,7 +948,7 @@ class MainTests(unittest.TestCase):
             xfoil = root / "xfoil.exe"
             xfoil.write_bytes(b"xfoil")
             shortlist = source / rank.STAGE_C_SHORTLIST_NAME
-            shortlist.write_text("a.dat\nb.dat\nc.dat\nd.dat\n", encoding="utf-8")
+            shortlist.write_text("d.dat\na.dat\nb.dat\nc.dat\n", encoding="utf-8")
             optima = {
                 "a.dat": (70000, 11.0), "b.dat": (50000, 5.0),
                 "c.dat": (30000, 0.0), "d.dat": (20000, 3.0),
@@ -985,14 +1005,15 @@ class MainTests(unittest.TestCase):
                              {(b"a", 70000), (b"d", 20000)})
             with (first / rank.STAGE_D_RANKING_NAME).open(newline="", encoding="utf-8") as handle:
                 rows = list(csv.DictReader(handle))
-            self.assertEqual([row["dat_filename"] for row in rows], ["b.dat", "a.dat", "c.dat", "d.dat"])
-            self.assertEqual([float(row["worst_drop_pct"]) for row in rows[:3]], [20.0, 30.0, 120.0])
+            self.assertEqual([row["dat_filename"] for row in rows], ["d.dat", "a.dat", "b.dat", "c.dat"])
+            self.assertEqual([row["stage_d_rank"] for row in rows], ["4", "2", "1", "3"])
+            self.assertEqual([float(row["worst_drop_pct"]) for row in rows[1:]], [30.0, 20.0, 120.0])
             self.assertEqual((rows[1]["best_re"], rows[1]["cl_cd_plus3"]), ("70000", "70.0"))
-            self.assertEqual(rows[3]["passed"], "False")
-            self.assertIn("MISSING_STAGE_D_PLUS3", rows[3]["flags"])
+            self.assertEqual(rows[0]["passed"], "False")
+            self.assertIn("MISSING_STAGE_D_PLUS3", rows[0]["flags"])
             self.assertIn("MISSING_STAGE_D_PLUS3", (first / rank.ERROR_LOG_NAME).read_text(encoding="utf-8"))
-            self.assertEqual((first / rank.STAGE_D_SHORTLIST_NAME).read_text().splitlines(), ["b.dat", "a.dat"])
-            self.assertEqual((second / rank.STAGE_D_SHORTLIST_NAME).read_text().splitlines(), ["b.dat", "a.dat"])
+            self.assertEqual((first / rank.STAGE_D_SHORTLIST_NAME).read_text().splitlines(), ["a.dat", "b.dat"])
+            self.assertEqual((second / rank.STAGE_D_SHORTLIST_NAME).read_text().splitlines(), ["a.dat", "b.dat"])
 
     def test_stage_d_retries_transient_failures_and_validates_legacy_metadata(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1068,7 +1089,7 @@ class MainTests(unittest.TestCase):
             xfoil = root / "xfoil.exe"
             xfoil.write_bytes(b"xfoil")
             shortlist = root / rank.STAGE_D_SHORTLIST_NAME
-            shortlist.write_text("a.dat\nb.dat\nc.dat\nd.dat\ne.dat\nmissing.dat\n", encoding="utf-8")
+            shortlist.write_text("c.dat\na.dat\nb.dat\nd.dat\ne.dat\nmissing.dat\n", encoding="utf-8")
             members = [(name + ".dat", name.encode("ascii")) for name in "abcde"]
             members.append(("not-shortlisted.dat", b"other"))
             args = SimpleNamespace(no_resume=False, stage_e_keep_pct=50.0, timeout=1.0, workers=3)
@@ -1115,22 +1136,23 @@ class MainTests(unittest.TestCase):
 
             with (first / rank.STAGE_E_RANKING_NAME).open(newline="", encoding="utf-8") as handle:
                 rows = list(csv.DictReader(handle))
-            self.assertEqual([row["dat_filename"] for row in rows], ["b.dat", "a.dat", "c.dat", "d.dat", "e.dat"])
-            self.assertEqual((rows[0]["max_cl"], rows[0]["max_cl_re"], rows[0]["max_cl_alpha"]),
+            self.assertEqual([row["dat_filename"] for row in rows], ["c.dat", "a.dat", "b.dat", "d.dat", "e.dat"])
+            self.assertEqual([row["stage_e_rank"] for row in rows], ["3", "2", "1", "4", "5"])
+            self.assertEqual((rows[2]["max_cl"], rows[2]["max_cl_re"], rows[2]["max_cl_alpha"]),
                              ("2.1", "20000", "6.0"))
             self.assertEqual((rows[1]["max_cl"], rows[1]["max_cl_re"], rows[1]["max_cl_alpha"]),
                              ("1.8", "60000", "9.0"))
             self.assertEqual((rows[1]["max_cl_60000"], rows[1]["max_cl_alpha_60000"],
                               rows[1]["converged_60000"]), ("1.8", "9.0", "True"))
-            self.assertEqual((rows[0]["max_cl_30000"], rows[0]["converged_30000"]), ("", "False"))
+            self.assertEqual((rows[2]["max_cl_30000"], rows[2]["converged_30000"]), ("", "False"))
             self.assertEqual((rows[3]["max_cl"], rows[3]["eligible"]), ("-0.5", "False"))
             self.assertEqual((rows[4]["max_cl"], rows[4]["eligible"]), ("", "False"))
-            self.assertIn("TIMEOUT_RE_10000", rows[0]["flags"])
-            self.assertIn("MISSING_RE_10000", rows[0]["flags"])
-            self.assertIn("MISSING_RE_30000", rows[0]["flags"])
-            self.assertEqual((first / rank.STAGE_E_SHORTLIST_NAME).read_text().splitlines(), ["b.dat", "a.dat"])
+            self.assertIn("TIMEOUT_RE_10000", rows[2]["flags"])
+            self.assertIn("MISSING_RE_10000", rows[2]["flags"])
+            self.assertIn("MISSING_RE_30000", rows[2]["flags"])
+            self.assertEqual((first / rank.STAGE_E_SHORTLIST_NAME).read_text().splitlines(), ["a.dat", "b.dat"])
             self.assertEqual((second / rank.STAGE_E_SHORTLIST_NAME).read_text().splitlines(),
-                             ["b.dat", "a.dat", "c.dat"])
+                             ["c.dat", "a.dat", "b.dat"])
             self.assertEqual(len((first / rank.STAGE_E_CHECKPOINT_NAME).read_text().splitlines()), 5)
 
     def test_standalone_stage_e_uses_latest_completed_stage_d(self):
@@ -1163,6 +1185,48 @@ class MainTests(unittest.TestCase):
             run = latest_run_dir(root)
             self.assertEqual((run / rank.STAGE_E_SHORTLIST_NAME).read_text().splitlines(), ["b.dat"])
             self.assertEqual(execute.call_count, 7)
+
+    def test_combined_stages_preserve_stage1_order_through_f(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with zipfile.ZipFile(root / rank.ZIP_NAME, "w") as archive:
+                for name in "abcd":
+                    archive.writestr(name + ".dat", name + "\n1 0.1\n0 0.1\n0 -0.1\n1 -0.1\n")
+
+            def polar(xfoil, temp_dir, reynolds, timeout):
+                name = (temp_dir / "foil.dat").read_text(encoding="utf-8")[0]
+                score = ({"a": 4.0, "b": 3.0, "c": 2.0, "d": 1.0} if reynolds == 50000
+                         else {"a": 5.0, "b": 6.0, "c": 7.0, "d": 8.0})[name]
+                side = score * (0.9 if name == "d" else 0.5)
+                return {0.0: (0.0, score, 1.0), -3.0: (-3.0, side, 1.0),
+                        3.0: (3.0, side, 1.0)}, [], ""
+
+            arguments = [
+                "rank_aerofoil.py", "--stage", "all", "--keep-pct", "100",
+                "--stage-c-keep-pct", "100", "--stage-d-keep-pct", "100",
+                "--stage-e-keep-pct", "100", "--no-resume", "--workers", "2",
+            ]
+            with patch.object(rank, "SCRIPT_DIR", root), patch.object(sys, "argv", arguments), \
+                    patch.object(rank, "resolve_xfoil", return_value=root / "xfoil.exe"), \
+                    patch.object(rank, "execute_polar", side_effect=polar), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(rank.main(), 0)
+            output = latest_run_dir(root)
+            self.assertEqual((output / rank.STAGE1_SHORTLIST_NAME).read_text().splitlines(),
+                             ["a.dat", "b.dat", "c.dat", "d.dat"])
+            for name in (rank.STAGE_B_SHORTLIST_NAME, rank.STAGE_C_SHORTLIST_NAME,
+                         rank.STAGE_D_SHORTLIST_NAME, rank.STAGE_E_SHORTLIST_NAME, rank.STAGE_F_SHORTLIST_NAME):
+                with self.subTest(stage=name):
+                    self.assertEqual((output / name).read_text().splitlines(), ["c.dat", "d.dat"])
+            for filename, column in (
+                (rank.STAGE_C_RANKING_NAME, "stage_c_rank"),
+                (rank.STAGE_D_RANKING_NAME, "stage_d_rank"),
+                (rank.STAGE_E_RANKING_NAME, "stage_e_rank"),
+            ):
+                with self.subTest(csv=filename), (output / filename).open(newline="", encoding="utf-8") as handle:
+                    rows = list(csv.DictReader(handle))
+                self.assertEqual([row["dat_filename"] for row in rows], ["c.dat", "d.dat"])
+                self.assertEqual([row[column] for row in rows], ["2", "1"])
 
     def test_stage2_uses_only_shortlisted_checkpoint_results(self):
         with tempfile.TemporaryDirectory() as directory:
