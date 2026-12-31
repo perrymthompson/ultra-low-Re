@@ -1,3 +1,19 @@
+# HOW TO RUN (PowerShell, from this folder)
+#   .\.venv\Scripts\python.exe compare_polars.py --shortlist runs\<run>\score_f_shortlist.txt
+#
+# --shortlist is required (there is no default). Any shortlist from a stage,
+# score, score-f or scorex run works: one .dat name per line.
+#
+# WHAT IT NEEDS
+#   - coord_seligFmt.zip, xfoil.exe and the polar cache filled by
+#     rank_aerofoil.py. XFOIL is never run: a polar that is not cached (at
+#     10k to 70k) is reported as missing. xfoil.exe must be the same one that
+#     filled the cache.
+#
+# WHAT YOU GET
+#   - a new folder under runs\ containing polar_comparison.html (open it in a
+#     browser) and a log of any missing or failed polars.
+#   - exit code 1 if there is an error or no airfoil has a cached polar.
 """Compare cached standard XFOIL polars for a user-supplied shortlist."""
 
 import argparse

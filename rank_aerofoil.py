@@ -1,11 +1,62 @@
-"""
+r"""
 Screen and rank Selig-format airfoils with XFOIL. Full documentation: README.md.
 
   ZIP -> Stage 1 -> B -> C -> D -> E -> F           (default run, see main())
-  then separately: score / scorex -> score-f / plot
+  then separately: score -> score-f / plot, or scorex -> plot
 
 Each stage writes a shortlist that the next one reads. The "STEP" comments
 inside each function describe the logic where it happens.
+
+HOW TO RUN (PowerShell, from this folder)
+  "python" below means .\.venv\Scripts\python.exe
+  The airfoils come from coord_seligFmt.zip; xfoil.exe must be beside this
+  script or on PATH. Every command writes into a new folder under runs\.
+
+1. SCREENING: all stages (1, B, C, D, E, F)
+    python rank_aerofoil.py
+  Keep every airfoil that passes, instead of the top 50% at each cut:
+    python rank_aerofoil.py --keep-pct 100 --stage-b-keep-pct 100 --stage-c-keep-pct 100 --stage-d-keep-pct 100 --stage-e-keep-pct 100
+
+2. ONE STAGE ONLY
+    python rank_aerofoil.py --stage F
+    python rank_aerofoil.py --stage C --shortlist runs\<run>\stage_b_shortlist.txt
+  --stage takes 1, B, C, D, E or F. Without --shortlist, stages B to F use the
+  newest shortlist from the stage before. score and scorex only accept a full
+  run (step 1), not a set of single-stage runs.
+
+3. SCORE: rank the latest full run with the standard weighting
+    python rank_aerofoil.py --stage score
+  Writes score_rankings.csv and score_shortlist.txt.
+
+4. SCORE-F: keep only the Stage F passers from the latest score run
+    python rank_aerofoil.py --stage score-f
+  Ranks and scores are not recalculated.
+
+5. SCOREX: re-rank with your own weights and Re ranges (cached polars only)
+    python rank_aerofoil.py --stage scorex --scorex-weights 60 20 10 10 --scorex-peak-re 20000 50000 --scorex-sum-re 20000 50000 --scorex-max-cl-re 20000 50000
+  Weights: peak CL/CD, fixed-angle sum, sensitivity, max CL; they total 100.
+  Ranges: MIN MAX within 10000-70000, in cached steps of 10000. A range is
+  only required if a weight that uses it is non-zero (the peak range serves
+  the first three weights). The default list is stage_e_shortlist.txt of the
+  latest full run; --shortlist replaces it, for example with that run's
+  stage_f_shortlist.txt.
+
+6. PLOT: web page of the airfoil outlines
+    python rank_aerofoil.py --stage plot
+  Plots the latest score run (not score-f or scorex). To plot a scorex result:
+    python rank_aerofoil.py --stage plot --shortlist runs\<scorex run>\scorex_shortlist.txt
+
+To compare polar curves, see compare_polars.py.
+
+OTHER OPTIONS (python rank_aerofoil.py --help lists all)
+  --no-resume        recompute, ignoring cached results AND cached failures
+  --workers N        parallel XFOIL tasks (default: CPU count)
+  --timeout S        seconds per XFOIL run (default 60); raising it does not
+                     retry a cached timeout
+  --limit N          only the first N airfoils in the ZIP (quick trial)
+  --stage1-re RE     Stage 1 Reynolds number (default 50000)
+  --tip-chord-mm MM  Stage F tip chord (default 15)
+  --min-feature-mm MM  Stage F minimum thickness (default 0.4)
 """
 
 # Future annotations keep result and mapping type hints independent of the
