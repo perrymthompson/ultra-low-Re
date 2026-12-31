@@ -45,19 +45,55 @@ class MetricsTests(unittest.TestCase):
                 self.assertEqual(execute_changed.call_count, 1)
             self.assertEqual(execute.call_count, 1)
 
-    def test_polar_cache_does_not_store_timeouts(self):
+    def test_polar_cache_stores_failures_and_refresh_overwrites_them(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            xfoil = root / "xfoil.exe"
+            xfoil.write_bytes(b"fake XFOIL")
+            database = root / rank.CACHE_DB_NAME
+
+            def run(cache, data):
+                return rank.run_single_re_task("a.dat", data, xfoil, 50000, 1.0, cache)[2:]
+
+            failures = {
+                b"timeout": {"return_value": (None, ["TIMEOUT_RE_50000"], "timed out")},
+                b"crash": {"return_value": (None, ["CRASH_RE_50000"], "crashed")},
+                b"worker": {"side_effect": RuntimeError("boom")},
+            }
+            for data, behaviour in failures.items():
+                with self.subTest(data=data), rank.PolarCache(database, xfoil) as cache:
+                    with patch.object(rank, "execute_polar", **behaviour) as execute:
+                        self.assertEqual(run(cache, data), run(cache, data))
+                    self.assertEqual(execute.call_count, 1)
+
+            success = ({0.0: (0.0, 1.0, 0.02)}, [], "")
+            with rank.PolarCache(database, xfoil, refresh=True) as cache:
+                with patch.object(rank, "execute_polar", return_value=success) as execute:
+                    self.assertEqual(run(cache, b"timeout"), success)
+                    self.assertEqual(run(cache, b"timeout"), success)
+                self.assertEqual(execute.call_count, 1)
+            with rank.PolarCache(database, xfoil) as cache:
+                self.assertEqual(cache.get(b"timeout", 50000), success)
+
+    def test_interrupted_xfoil_run_is_not_cached(self):
+        class Interrupted:
+            returncode = 0xC000013A
+
+            def communicate(self, *_args, **_kwargs):
+                return "", ""
+
+            def kill(self):
+                pass
+
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             xfoil = root / "xfoil.exe"
             xfoil.write_bytes(b"fake XFOIL")
             with rank.PolarCache(root / rank.CACHE_DB_NAME, xfoil) as cache:
-                with patch.object(
-                    rank, "execute_polar",
-                    return_value=(None, ["TIMEOUT_RE_50000"], "timed out"),
-                ) as execute:
-                    for _ in range(2):
-                        rank.run_single_re_task("a.dat", b"geometry", xfoil, 50000, 1.0, cache)
-                self.assertEqual(execute.call_count, 2)
+                with patch.object(rank.subprocess, "Popen", return_value=Interrupted()), \
+                        self.assertRaises(KeyboardInterrupt):
+                    rank.run_single_re_task("a.dat", b"geometry", xfoil, 50000, 1.0, cache)
+                self.assertIsNone(cache.get(b"geometry", 50000))
 
     def test_run_output_directories_are_unique(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -126,7 +162,6 @@ class MetricsTests(unittest.TestCase):
             self.assertEqual((second_run / rank.STAGE_E_SHORTLIST_NAME).read_text().splitlines(), ["a.dat"])
             self.assertEqual((first_run / rank.STAGE_F_SHORTLIST_NAME).read_text().splitlines(), ["a.dat"])
             self.assertEqual((second_run / rank.STAGE_F_SHORTLIST_NAME).read_text().splitlines(), ["a.dat"])
-            self.assertFalse((first_run / rank.RANKING_NAME).exists())
             self.assertEqual(execute.call_count, 7)
             with patch.object(rank, "SCRIPT_DIR", root), \
                     patch.object(sys, "argv", ["rank_aerofoil.py", "--stage", "score"]), \
@@ -154,25 +189,6 @@ class MetricsTests(unittest.TestCase):
         self.assertIn("pipe failure", diagnostic)
         self.assertIn("kill failure", diagnostic)
 
-    def test_negative_sensitivity_values_are_capped_at_missing_point_drop(self):
-        records = {
-            0.0: (0.0, 1.0, 0.01),
-            3.0: (3.0, -0.5, 0.01),
-            -3.0: (-3.0, -0.2, 0.01),
-        }
-        result = rank.calculate_airfoil_metrics("foil.dat", {10000: records}, [])
-        self.assertEqual(result["drop_plus3_pct"], 100.0)
-        self.assertEqual(result["drop_minus3_pct"], 100.0)
-        self.assertEqual(result["worst_drop_pm3deg_pct"], 100.0)
-        self.assertNotIn("MISSING_SENS_PLUS3", result["flags"])
-
-    def test_positive_and_missing_sensitivity_points_keep_their_behavior(self):
-        records = {0.0: (0.0, 1.0, 0.01), 3.0: (3.0, 0.6, 0.01)}
-        result = rank.calculate_airfoil_metrics("foil.dat", {10000: records}, [])
-        self.assertAlmostEqual(result["drop_plus3_pct"], 40.0)
-        self.assertEqual(result["drop_minus3_pct"], 100.0)
-        self.assertIn("MISSING_SENS_MINUS3", result["flags"])
-
     def test_worker_preserves_flags_from_each_polar_and_on_exception(self):
         data = b"1 0\n0.5 0.1\n0 0\n0.5 -0.1\n1 0\n"
         def fake_polar(xfoil, temp_dir, reynolds, timeout):
@@ -182,23 +198,19 @@ class MetricsTests(unittest.TestCase):
                 return None, ["TIMEOUT_RE_20000"], "Re=20000 timed out"
             raise RuntimeError("failure")
 
-        with patch.object(rank, "RE_VALUES", (10000, 20000, 30000)), \
-                patch.object(rank, "execute_polar", side_effect=fake_polar):
-            sweeps = list(rank.iter_airfoil_sweeps([("foil.dat", data)], Path("xfoil"), 1.0, 3))
-        name, polars, flags, logs = sweeps[0]
-        self.assertEqual(name, "foil.dat")
-        self.assertEqual(set(polars), {10000})
-        self.assertTrue({"UNPHYSICAL_VALUE_FILTERED", "TIMEOUT_RE_20000", "WORKER_EXCEPTION"} <= set(flags))
-        self.assertTrue(any("WORKER_EXCEPTION" in line for line in logs))
+        with patch.object(rank, "execute_polar", side_effect=fake_polar):
+            results = {
+                reynolds: (records, flags, diagnostic)
+                for _, reynolds, records, flags, diagnostic in rank.iter_re_results(
+                    [("foil.dat", data)], (10000, 20000, 30000), Path("xfoil"), 1.0, 3)
+            }
+        self.assertEqual({reynolds for reynolds, result in results.items() if result[0]}, {10000})
+        self.assertEqual(results[10000][1], ["UNPHYSICAL_VALUE_FILTERED"])
+        self.assertEqual(results[20000][1], ["TIMEOUT_RE_20000"])
+        self.assertEqual(results[30000][1], ["WORKER_EXCEPTION"])
+        self.assertIn("WORKER_EXCEPTION", results[30000][2])
 
-    def test_worker_logs_diagnostic_reynolds_only_once(self):
-        with patch.object(rank, "RE_VALUES", (10000,)), \
-                patch.object(rank, "execute_polar", return_value=(
-                    None, ["MISSING_POL_RE_10000"], "Re=10000 missing polar.pol")):
-            _, _, _, logs = next(rank.iter_airfoil_sweeps([("foil.dat", b"data")], Path("xfoil"), 1.0, 1))
-        self.assertEqual(logs, ["foil.dat Re=10000 missing polar.pol"])
-
-    def test_worker_passes_unparsed_bytes_and_checkpoints_only_metrics(self):
+    def test_worker_passes_unparsed_bytes(self):
         data = b"not a valid coordinate file\xff"
 
         def fake_polar(xfoil, temp_dir, reynolds, timeout):
@@ -206,37 +218,9 @@ class MetricsTests(unittest.TestCase):
             return {0.0: (0.0, 1.0, 0.01)}, [], ""
 
         with patch.object(rank, "execute_polar", side_effect=fake_polar):
-            name, reynolds, records, flags, _ = rank.run_single_re_task("bad.dat", data, Path("xfoil"), 10000, 1.0)
-        result = rank.calculate_airfoil_metrics(name, {reynolds: records}, flags)
-        self.assertNotIn("BAD_DAT_FORMAT", result["flags"])
-        self.assertNotIn("max_tc_pct", result)
-        self.assertNotIn("polars", result)
-        self.assertEqual(result["max_cl_cd"], 100.0)
-
-    def test_zero_score_eligible_airfoils_rank_above_failed_foils(self):
-        failed = rank.calculate_airfoil_metrics("failed.dat", {}, [])
-        negative = rank.calculate_airfoil_metrics("negative.dat", {10000: {0.0: (0.0, -1.0, 0.01)}}, [])
-        records = {0.0: (0.0, 1.0, 0.01)}
-        complete = {re: records for re in rank.SUM_RE_VALUES}
-        first = rank.calculate_airfoil_metrics("first.dat", complete, [])
-        second = rank.calculate_airfoil_metrics("second.dat", complete, [])
-        ranked = rank.normalize_and_rank([failed, negative, first, second])
-        self.assertEqual([item["dat_filename"] for item in ranked],
-                         ["first.dat", "second.dat", "failed.dat", "negative.dat"])
-        self.assertTrue(all(item["total_score"] == 0.0 for item in ranked))
-
-    def test_ranking_requires_every_10k_to_70k_sweep(self):
-        records = {0.0: (0.0, 1.0, 0.04)}
-        better = {0.0: (0.0, 1.0, 0.02)}
-        low_only = rank.calculate_airfoil_metrics(
-            "low_only.dat", {re: records for re in rank.SUM_RE_VALUES}, [])
-        gap = rank.calculate_airfoil_metrics(
-            "gap.dat", {re: better for re in rank.RE_VALUES if re != 30000}, [])
-        ranked = rank.normalize_and_rank([gap, low_only])
-        self.assertEqual([item["dat_filename"] for item in ranked], ["low_only.dat", "gap.dat"])
-        self.assertIn("INELIGIBLE_MISSING_10K_70K", gap["flags"])
-        self.assertNotIn("NO_CONVERGED_DATA", gap["flags"])
-        self.assertEqual(gap["total_score"], 0.0)
+            _, _, records, flags, _ = rank.run_single_re_task("bad.dat", data, Path("xfoil"), 10000, 1.0)
+        self.assertEqual(records, {0.0: (0.0, 1.0, 0.01)})
+        self.assertEqual(flags, [])
 
     def test_one_unphysical_row_rejects_the_whole_polar(self):
         # At Re=10,000 the CD floor is about 0.0226.
@@ -269,124 +253,75 @@ class MetricsTests(unittest.TestCase):
             self.assertEqual((temp_dir / "foil.dat").read_bytes(), b"data")
             return {0.0: (0.0, 1.0, 0.01)}, [], ""
 
-        with patch.object(rank, "RE_VALUES", (10000, 20000, 30000)), \
-                patch.object(rank, "execute_polar", side_effect=fake_polar):
-            sweeps = list(rank.iter_airfoil_sweeps([("foil.dat", b"data")], Path("xfoil"), 1.0, 3))
+        with patch.object(rank, "execute_polar", side_effect=fake_polar):
+            results = list(rank.iter_re_results(
+                [("foil.dat", b"data")], (10000, 20000, 30000), Path("xfoil"), 1.0, 3))
         self.assertEqual(len(set(directories)), 3)
-        self.assertEqual(set(sweeps[0][1]), {10000, 20000, 30000})
-        self.assertEqual(sweeps[0][2], [])
+        self.assertEqual({result[1] for result in results}, {10000, 20000, 30000})
+        self.assertEqual([result[3] for result in results], [[], [], []])
 
 
-class ExportTests(unittest.TestCase):
-    def test_top_ten_export_and_old_checkpoint_compatibility(self):
+XFOIL_EXE = Path(__file__).with_name("xfoil.exe")
+
+
+class PolarFormatTests(unittest.TestCase):
+    def test_parse_polar_reads_xfoil_layout(self):
+        header = (
+            "  \n       XFOIL         Version 6.99\n  \n"
+            " Calculated polar for: NACA 0012\n  \n"
+            " 1 1 Reynolds number fixed          Mach number fixed\n  \n"
+            " xtrf =   1.000 (top)        1.000 (bottom)\n"
+            " Mach =   0.000     Re =     0.040 e 6     Ncrit =   9.000\n  \n"
+            "   alpha    CL        CD       CDp       CM     Top_Xtr  Bot_Xtr\n"
+            "  ------ -------- --------- --------- -------- -------- --------\n"
+        )
+        self.assertEqual(rank.parse_polar(header), {})
+        rows = (
+            "   0.000   0.1000   0.02000   0.01000  -0.0500   0.9000   1.0000\n"
+            "  -0.500  -0.0100   0.02100   0.01100  -0.0400   0.9500   0.8000\n"
+            "   0.000   0.2000   0.03000   0.01000  -0.0500   0.9000   1.0000\n"
+        )
+        self.assertEqual(
+            rank.parse_polar(header + rows),
+            {0.0: (0.0, 0.1, 0.02), -0.5: (-0.5, -0.01, 0.021)},
+        )
+
+
+@unittest.skipUnless(os.name == "nt" and XFOIL_EXE.is_file(), "requires xfoil.exe")
+class XfoilCoordinateLoadingTests(unittest.TestCase):
+    """Check how the real XFOIL binary reads coordinate files."""
+
+    POINTS = [
+        (1.0, 0.0), (0.75, 0.04), (0.5, 0.06), (0.25, 0.055), (0.1, 0.04),
+        (0.0, 0.0), (0.1, -0.02), (0.25, -0.025), (0.5, -0.02), (0.75, -0.01),
+        (1.0, 0.0),
+    ]
+
+    def load(self, title, separator="  "):
+        lines = [title] if title else []
+        lines += ["{}{}{}".format(x, separator, y) for x, y in self.POINTS]
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            archive_path = root / "data.zip"
-            ranked = []
-            with zipfile.ZipFile(archive_path, "w") as archive:
-                for i in range(12):
-                    name = f"nested/foil{i}.dat"
-                    archive.writestr(name, f"foil{i}")
-                    ranked.append({
-                        "rank": i + 1, "dat_filename": name,
-                        "airfoil_name": "unsafe:name" if i == 1 else f"foil{i}",
-                        "max_cl_cd": 0.0 if i == 0 else 50.0,
-                        "converged_re_count": 11, "max_tc_pct": 12.0,
-                    })
-            checkpoint = root / "checkpoint.jsonl"
-            checkpoint.write_text(json.dumps(ranked[1]) + "\n", encoding="utf-8")
-            loaded = rank.read_checkpoint(checkpoint)
-            self.assertEqual(loaded["nested/foil1.dat"]["max_tc_pct"], 12.0)
-            ranking_path = root / "ranking.csv"
-            rank.write_ranking_csv(ranking_path, list(loaded.values()))
-            with ranking_path.open(newline="", encoding="utf-8") as handle:
-                self.assertNotIn("max_tc_pct", next(csv.reader(handle)))
+            Path(directory, "foil.dat").write_text("\n".join(lines) + "\n", encoding="ascii")
+            return subprocess.run(
+                [str(XFOIL_EXE)], cwd=directory, capture_output=True, text=True,
+                input="PLOP\nG\n\nLOAD foil.dat\nPANE\n\nQUIT\n", timeout=30,
+            ).stdout
 
-            polar_dir = root / "top10_polars"
-            polar_dir.mkdir()
-            (polar_dir / "stale.CSV").write_text("stale", encoding="utf-8")
-            (polar_dir / "keep.txt").write_text("keep", encoding="utf-8")
-            calls = []
+    def test_labeled_space_and_comma_files_load_and_repanel(self):
+        for separator in ("  ", ", "):
+            with self.subTest(separator=separator):
+                output = self.load("Test foil", separator)
+                self.assertRegex(output, r"input coordinate points:\s+11\b")
+                self.assertIn("Number of panel nodes", output)
 
-            def fake_polar(xfoil, temp_dir, reynolds, timeout):
-                calls.append(((temp_dir / "foil.dat").read_bytes(), reynolds, timeout))
-                return {2.0: (2.0, 1.0, 0.02), -1.0: (-1.0, 0.2, 0.01)}, [], ""
+    @unittest.expectedFailure
+    def test_tab_separated_file_loads_all_points(self):
+        self.assertRegex(self.load("Test foil", "\t"), r"input coordinate points:\s+11\b")
 
-            with patch.object(rank, "execute_polar", side_effect=fake_polar), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                self.assertTrue(rank.export_top_polars(ranked, archive_path, root / "xfoil.exe", root, 5.0, 3))
-
-            self.assertEqual(len(calls), 10 * len(rank.RE_VALUES))
-            self.assertEqual({call[1] for call in calls}, set(rank.RE_VALUES))
-            self.assertEqual({call[2] for call in calls}, {5.0})
-            self.assertNotIn(b"foil0", {call[0] for call in calls})
-            self.assertNotIn(b"foil11", {call[0] for call in calls})
-            self.assertEqual(len(list(polar_dir.glob("*.csv"))), 10)
-            self.assertFalse((polar_dir / "stale.CSV").exists())
-            self.assertTrue((polar_dir / "keep.txt").exists())
-            with (polar_dir / "rank_02_unsafe_name_polars.csv").open(newline="", encoding="utf-8") as handle:
-                rows = list(csv.reader(handle))
-            self.assertEqual(rows[0], ["reynolds", "alpha", "cl", "cd", "cl_cd"])
-            self.assertEqual(rows[1], ["10000", "-1.0", "0.2", "0.01", "20.0"])
-            self.assertEqual(rows[2], ["10000", "2.0", "1.0", "0.02", "50.0"])
-            self.assertEqual(rows[3][0], "20000")
-
-    def test_export_reports_missing_members_and_incomplete_sweeps(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            archive_path = root / "data.zip"
-            with zipfile.ZipFile(archive_path, "w") as archive:
-                archive.writestr("present.dat", "data")
-            ranked = [
-                {"rank": 1, "dat_filename": "missing.dat", "airfoil_name": "missing",
-                 "converged_re_count": 1, "max_cl_cd": 1.0},
-                {"rank": 2, "dat_filename": "present.dat", "airfoil_name": "present",
-                 "converged_re_count": 1, "max_cl_cd": 1.0},
-            ]
-            errors = io.StringIO()
-            with patch.object(rank, "execute_polar", return_value=(None, ["TIMEOUT_RE_10000"], "timed out")), \
-                    contextlib.redirect_stderr(errors), contextlib.redirect_stdout(io.StringIO()):
-                self.assertFalse(rank.export_top_polars(ranked, archive_path, root / "xfoil.exe", root, 1.0, 1))
-            self.assertIn("cannot export missing.dat", errors.getvalue())
-            self.assertIn("TIMEOUT_RE_10000", errors.getvalue())
-            error_log = (root / rank.ERROR_LOG_NAME).read_text(encoding="utf-8")
-            self.assertIn("cannot export missing.dat", error_log)
-            self.assertIn("TIMEOUT_RE_10000", error_log)
-            self.assertIn("timed out", error_log)
-            self.assertTrue((root / "top10_polars" / "rank_02_present_polars.csv").is_file())
-
-    def test_partial_rerun_succeeds_only_when_checkpoint_metrics_match(self):
-        records = {0.0: (0.0, 1.0, 0.01)}
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            archive_path = root / "data.zip"
-            with zipfile.ZipFile(archive_path, "w") as archive:
-                archive.writestr("foil.dat", "data")
-            with patch.object(rank, "RE_VALUES", (10000, 20000)), \
-                    patch.object(rank, "SUM_RE_VALUES", (10000,)):
-                item = rank.calculate_airfoil_metrics("foil.dat", {10000: records}, [])
-                item["rank"] = 1
-
-                def fake_polar(xfoil, temp_dir, reynolds, timeout):
-                    if reynolds == 10000:
-                        return records, [], ""
-                    return None, ["MISSING_POL_RE_20000"], "missing"
-
-                errors = io.StringIO()
-                with patch.object(rank, "execute_polar", side_effect=fake_polar), \
-                        contextlib.redirect_stderr(errors), contextlib.redirect_stdout(io.StringIO()):
-                    self.assertTrue(rank.export_top_polars([item], archive_path, root / "xfoil.exe", root, 1.0, 1))
-                    # A sweep recovered or lost on rerun is only a warning.
-                    item["converged_re_count"] = 2
-                    self.assertTrue(rank.export_top_polars([item], archive_path, root / "xfoil.exe", root, 1.0, 1))
-                    self.assertIn("converged_re_count differed for foil.dat (2 -> 1)", errors.getvalue())
-                    item["max_cl_cd"] = 200.0
-                    self.assertFalse(rank.export_top_polars([item], archive_path, root / "xfoil.exe", root, 1.0, 1))
-                self.assertIn("missing_Re=[20000]", errors.getvalue())
-                self.assertIn("differs from ranking", errors.getvalue())
-                error_log = (root / rank.ERROR_LOG_NAME).read_text(encoding="utf-8")
-                self.assertIn("missing_Re=[20000]", error_log)
-                self.assertIn("differs from ranking", error_log)
+    @unittest.expectedFailure
+    def test_file_without_name_line_is_still_repanelled(self):
+        # XFOIL prompts for a name and consumes the PANE command as the answer.
+        self.assertIn("Number of panel nodes", self.load(None))
 
 
 class ScoreTests(unittest.TestCase):
@@ -499,6 +434,26 @@ class ScoreTests(unittest.TestCase):
             self.assertIn("a.dat: Stage B has 2 matching rows", errors.getvalue())
             self.assertIn("c.dat: Stage D passed is not True", errors.getvalue())
             self.assertEqual((output / rank.SCORE_SHORTLIST_NAME).read_text().splitlines(), ["b.dat", "tie.dat"])
+
+    def test_scoring_drops_broken_geometry_before_normalizing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = self.make_combined_run(root, "completed")
+            path = source / rank.STAGE_F_RESULTS_NAME
+            text = path.read_text(encoding="utf-8")
+            path.write_text(text.replace("c.dat,False,THIN_TRAILING", "c.dat,False,BAD_CHORD;THIN_TRAILING"),
+                            encoding="utf-8")
+            output = root / "score"
+            output.mkdir()
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors), contextlib.redirect_stdout(io.StringIO()):
+                rank.run_score_stage(source, output)
+            with (output / rank.SCORE_RANKING_NAME).open(newline="", encoding="utf-8") as handle:
+                scored = {row["dat_filename"]: row for row in csv.DictReader(handle)}
+            self.assertEqual(set(scored), {"a.dat", "b.dat", "tie.dat"})
+            # b.dat now defines the upper bound of the peak CL/CD scale.
+            self.assertAlmostEqual(float(scored["b.dat"]["norm_best_cl_cd"]), 1.0)
+            self.assertIn("c.dat: Stage F BAD_CHORD", errors.getvalue())
 
     def test_scoring_retains_candidates_with_unknown_geometry(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -719,7 +674,7 @@ class MainTests(unittest.TestCase):
     def test_corrupt_checkpoint_line_is_logged_and_valid_lines_resume(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            checkpoint = root / rank.CHECKPOINT_NAME
+            checkpoint = root / rank.STAGE1_CHECKPOINT_NAME
             checkpoint.write_text('{"dat_filename":"good.dat"}\n{bad json\n', encoding="utf-8")
             errors = io.StringIO()
             with contextlib.redirect_stderr(errors):
@@ -857,6 +812,29 @@ class MainTests(unittest.TestCase):
                  (1.0, 0.0), (1.0, 2.0), (0.0, 2.0)], 0.5
             )
 
+    def test_stage_f_fails_shapes_whose_chord_is_not_one(self):
+        def outline(scale, lift=0.0):
+            points = [(1, 0.05), (0, 0.05), (0, -0.05), (1, -0.05)]
+            # lift tilts the chord line while leaving the x extent at scale.
+            return "title\n{}".format("".join(
+                "{} {}\n".format(x * scale, y + x * lift) for x, y in points
+            )).encode()
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            members = [("ok.dat", outline(0.96)), ("short.dat", outline(0.7)),
+                       ("long.dat", outline(1.2)), ("slanted.dat", outline(1.0, 1.0))]
+            shortlist = root / "input.txt"
+            shortlist.write_text("".join(name + "\n" for name, _ in members), encoding="utf-8")
+            args = SimpleNamespace(tip_chord_mm=10.0, min_feature_mm=0.4)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rank.run_stage_f_filter(members, shortlist, args, root)
+            with (root / rank.STAGE_F_RESULTS_NAME).open(newline="", encoding="utf-8") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual(["BAD_CHORD" in row["flags"] for row in rows], [False, True, True, True])
+            self.assertEqual(rows[0]["passed"], "True")
+            self.assertAlmostEqual(float(rows[1]["original_chord"]), 0.7, places=2)
+
     def test_stage_f_filters_in_input_order_at_configured_threshold(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -865,7 +843,7 @@ class MainTests(unittest.TestCase):
                 "b.dat\na.dat\nthin.dat\nbad.dat\nambiguous.dat\nmissing.dat\nduplicate.dat\nb.dat\n",
                 encoding="utf-8",
             )
-            exact = b"Shifted\n4 0.04\n2 0.04\n2 -0.04\n4 -0.04\n"
+            exact = b"Shifted\n3 0.02\n2 0.02\n2 -0.02\n3 -0.02\n"
             thin = b"1 0.019\n0 0.019\n0 -0.019\n1 -0.019\n"
             ambiguous = b"1 0.1\n0.04 0.1\n0.04 -0.1\n0 0\n1 -0.1\n"
             members = [
@@ -908,7 +886,22 @@ class MainTests(unittest.TestCase):
                 with patch.object(rank, "GEOMETRY_CACHE_VERSION", rank.GEOMETRY_CACHE_VERSION + 1):
                     self.assertIsNone(cache.get(data))
 
-    def test_standalone_stage_f_reuses_geometry_cache_without_xfoil_and_no_resume_bypasses_it(self):
+    def test_geometry_errors_are_cached_until_refresh(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "list.txt").write_text("a.dat\n", encoding="utf-8")
+            args = SimpleNamespace(min_feature_mm=0.4, tip_chord_mm=15.0)
+            calls = []
+            for refresh in (False, False, True):
+                with rank.GeometryCache(root / rank.CACHE_DB_NAME, refresh=refresh) as cache, \
+                        patch.object(rank, "normalize_geometry", wraps=rank.normalize_geometry) as normalize, \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    rank.run_stage_f_filter([("a.dat", b"bad")], root / "list.txt", args, root, cache)
+                    calls.append(normalize.call_count)
+                    self.assertIn("GEOMETRY_ERROR", (root / rank.STAGE_F_RESULTS_NAME).read_text())
+            self.assertEqual(calls, [1, 0, 1])
+
+    def test_standalone_stage_f_reuses_geometry_cache_without_xfoil_and_no_resume_recomputes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             geometry = "1 0.1\n0 0.1\n0 -0.1\n1 -0.1\n"
@@ -948,7 +941,6 @@ class MainTests(unittest.TestCase):
                                  [("existing", "unchanged")])
             with patch.object(rank, "SCRIPT_DIR", root), \
                     patch.object(sys, "argv", ["rank_aerofoil.py", "--stage", "F", "--no-resume"]), \
-                    patch.object(rank, "GeometryCache", side_effect=AssertionError("cache should not open")), \
                     patch.object(rank, "normalize_geometry", wraps=rank.normalize_geometry) as normalize, \
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(rank.main(), 0)
@@ -1351,7 +1343,7 @@ class MainTests(unittest.TestCase):
             self.assertEqual((first / rank.STAGE_D_SHORTLIST_NAME).read_text().splitlines(), ["a.dat", "b.dat"])
             self.assertEqual((second / rank.STAGE_D_SHORTLIST_NAME).read_text().splitlines(), ["a.dat", "b.dat"])
 
-    def test_stage_d_retries_transient_failures_and_validates_legacy_metadata(self):
+    def test_stage_d_caches_failures_and_validates_legacy_metadata(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             xfoil = root / "xfoil.exe"
@@ -1365,7 +1357,7 @@ class MainTests(unittest.TestCase):
                 self.assertFalse(result["passed"])
                 self.assertIn("MISSING_STAGE_D_PLUS3", result["flags"])
                 self.assertEqual(execute.call_count, 1)
-                self.assertIsNone(cache.get(b"a", 50000, rank.build_stage_d_commands(50000, 0.0)))
+                self.assertIsNotNone(cache.get(b"a", 50000, rank.build_stage_d_commands(50000, 0.0)))
 
             shortlist = root / rank.STAGE_C_SHORTLIST_NAME
             shortlist.write_text("a.dat\n", encoding="utf-8")
@@ -1419,7 +1411,7 @@ class MainTests(unittest.TestCase):
             self.assertEqual((result["best_re"], result["best_opt_alpha"], result["worst_drop_pct"]),
                              (70000, 5.0, 20.0))
 
-    def test_stage_e_ranks_max_cl_partial_sweeps_and_retries_cache_misses(self):
+    def test_stage_e_ranks_max_cl_partial_sweeps_and_caches_failures(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             xfoil = root / "xfoil.exe"
@@ -1455,19 +1447,14 @@ class MainTests(unittest.TestCase):
                     for reynolds in (10000, 20000, 30000, 40000, 50000, 60000, 70000):
                         if data != b"b" or reynolds != 10000:
                             cache.put(data, reynolds, polar(data, reynolds))
-                outcomes = [
-                    (None, ["TIMEOUT_RE_10000"], "timed out"),
-                    ({0.0: (0.0, 0.5, 0.1)}, [], ""),
-                ]
                 errors = io.StringIO()
-                with patch.object(rank, "execute_polar", side_effect=outcomes) as execute, \
+                with patch.object(rank, "execute_polar",
+                                  return_value=(None, ["TIMEOUT_RE_10000"], "timed out")) as execute, \
                         contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors):
                     rank.run_stage_e_prefilter(members, shortlist, xfoil, args, first, cache)
-                    self.assertIsNone(cache.get(b"b", 10000))
                     args.stage_e_keep_pct = 100.0
                     rank.run_stage_e_prefilter(members, shortlist, xfoil, args, second, cache)
-                self.assertEqual(execute.call_count, 2)
-                self.assertIsNotNone(cache.get(b"b", 10000))
+                self.assertEqual(execute.call_count, 1)
                 self.assertIn("missing.dat", errors.getvalue())
 
             with (first / rank.STAGE_E_RANKING_NAME).open(newline="", encoding="utf-8") as handle:
@@ -1525,6 +1512,7 @@ class MainTests(unittest.TestCase):
     def test_combined_stages_preserve_stage1_order_through_f(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            (root / "xfoil.exe").write_bytes(b"xfoil")
             with zipfile.ZipFile(root / rank.ZIP_NAME, "w") as archive:
                 for name in "abcd":
                     archive.writestr(name + ".dat", name + "\n1 0.1\n0 0.1\n0 -0.1\n1 -0.1\n")
@@ -1564,114 +1552,13 @@ class MainTests(unittest.TestCase):
                 self.assertEqual([row["dat_filename"] for row in rows], ["c.dat", "d.dat"])
                 self.assertEqual([row[column] for row in rows], ["2", "1"])
 
-    def test_stage2_uses_only_shortlisted_checkpoint_results(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            args = SimpleNamespace(no_resume=False, timeout=1.0, workers=3)
-            members = [("old.dat", b"old"), ("new.dat", b"new"), ("stale.dat", b"stale")]
-            shortlist = root / "shortlist.txt"
-            shortlist.write_text("old.dat\nnew.dat\n", encoding="utf-8")
-            with patch.object(rank, "RE_VALUES", (10000, 20000, 30000)):
-                old = rank.calculate_airfoil_metrics("old.dat", {10000: {0.0: (0.0, 1.0, 0.01)}}, [])
-                stale = rank.calculate_airfoil_metrics("stale.dat", {10000: {0.0: (0.0, 2.0, 0.01)}}, [])
-                with (root / rank.CHECKPOINT_NAME).open("w", encoding="utf-8") as handle:
-                    for item in (old, stale):
-                        handle.write(json.dumps(item) + "\n")
-                calls = []
-
-                def fake_polar(xfoil, temp_dir, reynolds, timeout):
-                    calls.append(((temp_dir / "foil.dat").read_bytes(), reynolds))
-                    if reynolds == 20000:
-                        return None, ["TIMEOUT_RE_20000"], "Re=20000 timeout"
-                    return {0.0: (0.0, 0.5, 0.01)}, [], ""
-
-                output = io.StringIO()
-                with patch.object(rank, "execute_polar", side_effect=fake_polar), \
-                        patch.object(rank, "export_top_polars", return_value=True) as export, \
-                        contextlib.redirect_stdout(output), patch("builtins.print", wraps=print) as printer:
-                    self.assertTrue(rank.run_stage2_ranking(members, shortlist, root / "data.zip", root / "xfoil.exe", args, root))
-                self.assertEqual(set(calls), {(b"new", 10000), (b"new", 20000), (b"new", 30000)})
-                ranked = export.call_args.args[0]
-                self.assertEqual({item["dat_filename"] for item in ranked}, {"old.dat", "new.dat"})
-                self.assertIn("new.dat | 2/2 completed", output.getvalue())
-                self.assertIn("timeouts=1 | errors=1", output.getvalue())
-                progress = [call for call in printer.call_args_list if "Progress:" in call.args[0]]
-                self.assertEqual(len(progress), 1)
-                self.assertTrue(progress[0].kwargs.get("flush"))
-                log = (root / rank.ERROR_LOG_NAME).read_text()
-                self.assertIn("new.dat Re=20000 timeout", log)
-                self.assertIn("new.dat METRIC_FLAGS:", log)
-                self.assertNotIn("stale.dat", (root / rank.RANKING_NAME).read_text())
-
-    def test_stage2_logs_execution_flags_without_diagnostics(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            shortlist = root / "shortlist.txt"
-            shortlist.write_text("foil.dat\n", encoding="utf-8")
-            args = SimpleNamespace(no_resume=True, timeout=1.0, workers=1)
-            sweeps = [("foil.dat", {}, ["CRASH_RE_10000"], [])]
-            with patch.object(rank, "iter_airfoil_sweeps", return_value=iter(sweeps)), \
-                    patch.object(rank, "export_top_polars", return_value=True), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                self.assertTrue(rank.run_stage2_ranking(
-                    [("foil.dat", b"data")], shortlist, root / "data.zip", root / "xfoil.exe", args, root))
-            log = (root / rank.ERROR_LOG_NAME).read_text(encoding="utf-8")
-            self.assertIn("foil.dat EXECUTION_FLAGS: CRASH_RE_10000", log)
-
-    def test_stage2_checkpoints_finished_airfoil_before_slow_one(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            shortlist = root / "shortlist.txt"
-            shortlist.write_text("fast.dat\nslow.dat\n", encoding="utf-8")
-            args = SimpleNamespace(no_resume=True, timeout=1.0, workers=4)
-            release_slow = threading.Event()
-            fast_saved = threading.Event()
-            outcomes = []
-            original_append = rank.append_checkpoint
-
-            def checkpoint_and_signal(handle, result):
-                original_append(handle, result)
-                if result["dat_filename"] == "fast.dat":
-                    fast_saved.set()
-
-            def fake_polar(xfoil, temp_dir, reynolds, timeout):
-                if (temp_dir / "foil.dat").read_bytes() == b"slow":
-                    if not release_slow.wait(timeout=10.0):
-                        raise RuntimeError("slow task was not released")
-                return {0.0: (0.0, 1.0, 0.01)}, [], ""
-
-            def run():
-                try:
-                    outcomes.append(rank.run_stage2_ranking(
-                        [("fast.dat", b"fast"), ("slow.dat", b"slow")],
-                        shortlist, root / "data.zip", root / "xfoil.exe", args, root))
-                except Exception as exc:
-                    outcomes.append(exc)
-
-            with patch.object(rank, "RE_VALUES", (10000, 20000)), \
-                    patch.object(rank, "execute_polar", side_effect=fake_polar), \
-                    patch.object(rank, "append_checkpoint", side_effect=checkpoint_and_signal), \
-                    patch.object(rank, "export_top_polars", return_value=True), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                thread = threading.Thread(target=run)
-                thread.start()
-                try:
-                    self.assertTrue(fast_saved.wait(timeout=5.0))
-                    lines = (root / rank.CHECKPOINT_NAME).read_text().splitlines()
-                    self.assertEqual([json.loads(line)["dat_filename"] for line in lines], ["fast.dat"])
-                finally:
-                    release_slow.set()
-                    thread.join(timeout=10.0)
-                self.assertFalse(thread.is_alive())
-            self.assertEqual(outcomes, [True])
-
     def test_main_modes_no_resume_and_missing_shortlist(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            (root / "xfoil.exe").write_bytes(b"xfoil")
             with zipfile.ZipFile(root / rank.ZIP_NAME, "w") as archive:
                 archive.writestr("a.dat", "a")
                 archive.writestr("b.dat", "b")
-            (root / rank.CHECKPOINT_NAME).write_text("preserve stage 2", encoding="utf-8")
             (root / rank.ERROR_LOG_NAME).write_text("old log", encoding="utf-8")
             args = SimpleNamespace(stage="1", shortlist=None, limit=1, no_resume=True,
                                    stage1_re=50000, keep_pct=10.0, timeout=1.0, workers=2)
@@ -1682,7 +1569,6 @@ class MainTests(unittest.TestCase):
                 self.assertEqual(rank.main(), 0)
             run_dir = latest_run_dir(root)
             self.assertEqual((run_dir / rank.STAGE1_SHORTLIST_NAME).read_text().splitlines(), ["a.dat"])
-            self.assertEqual((root / rank.CHECKPOINT_NAME).read_text(), "preserve stage 2")
             self.assertNotIn("old log", (run_dir / rank.ERROR_LOG_NAME).read_text())
             args.stage = "B"
             args.shortlist = root / "missing.txt"
@@ -1693,12 +1579,12 @@ class MainTests(unittest.TestCase):
                 self.assertEqual(rank.main(), 1)
             self.assertIn("shortlist not found", errors.getvalue())
             self.assertIn("shortlist not found", (latest_run_dir(root) / rank.ERROR_LOG_NAME).read_text())
-            self.assertEqual((root / rank.CHECKPOINT_NAME).read_text(), "preserve stage 2")
 
     def test_bad_zip_member_is_logged_and_skipped_after_log_reset(self):
         for error_type in (OSError, zipfile.BadZipFile):
             with self.subTest(error_type=error_type), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
+                (root / "xfoil.exe").write_bytes(b"xfoil")
                 with zipfile.ZipFile(root / rank.ZIP_NAME, "w") as archive:
                     archive.writestr("bad.dat", "bad")
                     archive.writestr("good1.dat", "one")
@@ -1757,10 +1643,10 @@ class MainTests(unittest.TestCase):
     def test_both_runs_stage1_through_f_and_standalone_b_accepts_custom_shortlist(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            (root / "xfoil.exe").write_bytes(b"xfoil")
             with zipfile.ZipFile(root / rank.ZIP_NAME, "w") as archive:
                 archive.writestr("a.dat", "a\n1 0.1\n0 0.1\n0 -0.1\n1 -0.1\n")
                 archive.writestr("b.dat", "b\n1 0.1\n0 0.1\n0 -0.1\n1 -0.1\n")
-            (root / rank.CHECKPOINT_NAME).write_text("stale stage 2\n", encoding="utf-8")
             (root / rank.STAGE1_CHECKPOINT_NAME).write_text("stale stage 1\n", encoding="utf-8")
             args = SimpleNamespace(stage="both", shortlist=None, limit=None, no_resume=True,
                                    stage1_re=50000, keep_pct=50.0, stage_b_keep_pct=50.0, stage_c_keep_pct=50.0,
@@ -1786,7 +1672,7 @@ class MainTests(unittest.TestCase):
                 self.assertEqual(rank.main(), 0)
             first_run = latest_run_dir(root)
             self.assertEqual((first_run / rank.STAGE1_SHORTLIST_NAME).read_text().splitlines(), ["b.dat"])
-            self.assertEqual(len(calls), 12)
+            self.assertEqual(len(calls), 4)  # later stages reuse this run's refreshed polars
             self.assertEqual(sum(name.startswith(b"a\n") for name, _ in calls), 1)
             checkpoint = [
                 json.loads(line)
@@ -1820,11 +1706,11 @@ class MainTests(unittest.TestCase):
     def test_stage_b_no_resume_preserves_stage1_checkpoint(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            (root / "xfoil.exe").write_bytes(b"xfoil")
             with zipfile.ZipFile(root / rank.ZIP_NAME, "w") as archive:
                 archive.writestr("a.dat", "a")
             (root / rank.STAGE1_CHECKPOINT_NAME).write_text("stage 1 state", encoding="utf-8")
             (root / rank.STAGE1_SHORTLIST_NAME).write_text("a.dat\n", encoding="utf-8")
-            (root / rank.CHECKPOINT_NAME).write_text("stale", encoding="utf-8")
             args = SimpleNamespace(stage="B", shortlist=None, limit=None, no_resume=True,
                                    stage1_re=50000, keep_pct=10.0, stage_b_keep_pct=50.0,
                                    timeout=1.0, workers=2)

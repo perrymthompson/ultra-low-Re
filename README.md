@@ -22,11 +22,15 @@ Install Python 3.15.2 (the version used for the current development environment)
 py -3.15 -m venv .venv
 ```
 
-Run the tests:
+Run the tests (the `run_xfoil_lau` and `selig_circular` tests also need
+`openpyxl` and NumPy):
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest test_rank_aerofoil.py
+.\.venv\Scripts\python.exe -m unittest test_rank_aerofoil test_scorex test_compare_polars test_run_xfoil_lau test_selig_circular
 ```
+
+On Windows, a few tests that pick the newest run folder can fail intermittently
+when two folders get the same timestamp; rerun them if that happens.
 
 Run Stage 1 followed by Stages B, C, D, E and F. Stage 1 defaults to Re=50,000 and keeps 50%
 of profiles that produce an accepted polar with positive peak CL/CD. Stage B
@@ -98,7 +102,12 @@ strictly between 0 and 1.
 For each coordinate outline, Stage F reports whether its original minimum and
 maximum x values were within 0.001 of 0 and 1, respectively. It shifts x by
 the original minimum and divides both x and y by the x span; it does not rotate
-the geometry or modify the source ZIP. At normalized x stations
+the geometry or modify the source ZIP. Stage F also fails a shape as `BAD_CHORD`
+when its chord (trailing-edge midpoint to farthest point, in original file units)
+differs from 1 by more than 5%, which catches partial elements and wrongly scaled
+files. It does not reject tilt alone.
+
+At normalized x stations
 `min_feature_mm / tip_chord_mm` and `1 - min_feature_mm / tip_chord_mm`, it
 linearly interpolates the upper and lower intersections and compares their
 difference, scaled by the tip chord, against the minimum thickness. Both must
@@ -145,12 +154,14 @@ and combines Stage B peak CL/CD (60%), Stage C fixed-angle CL/CD sum (20%),
 Stage D worst percentage drop (10%, smaller is better), and Stage E maximum CL
 (10%). A constant metric contributes zero, and ties retain Stage E shortlist order.
 The ranked CSV includes the Stage F pass/fail status, flags, diagnostic and
-measured thicknesses. Stage F does not affect the score or exclude candidates;
-the score shortlist therefore includes both passing and failing geometries and
-is not a list of profiles confirmed printable.
-This differs from the former Stage 2 score: Stage C's sum uses one fixed
-angle, rather than a separate peak at each Reynolds number, and the metrics
-use the Stage B-E results rather than 10k-110k sweeps.
+measured thicknesses. Candidates flagged `BAD_CHORD` or `GEOMETRY_ERROR` by
+Stage F are excluded before normalization, so they cannot affect other scores.
+Other Stage F failures, such as thin features, do not affect the score or exclude
+candidates; the score shortlist therefore includes both passing and failing
+geometries and is not a list of profiles confirmed printable. `scorex` applies
+the same exclusion.
+Stage C's sum uses one fixed angle for each airfoil, not a separate peak at each
+Reynolds number.
 
 Candidates with missing, duplicated, invalid, or ineligible metric rows are
 excluded with a warning naming the airfoil and reason. Stage C's documented
@@ -160,7 +171,6 @@ the candidate remains in the ranking. The new run
 contains `score_rankings.csv`, `score_shortlist.txt` in score order, and a
 log identifying the source run and any exclusions. The most recent complete
 combined run is selected by its Stage F shortlist's modification time.
-`--stage 2` and its top-ten polar exports are no longer available;
 `--stage score` does not accept `--shortlist` or `--limit`.
 
 ### Configurable cache-only scoring
@@ -191,8 +201,10 @@ The ZIP, matching XFOIL executable (for its cache fingerprint), and SQLite cache
 must be available. `--no-resume` and `--limit` are not supported for scorex.
 
 Pass `--shortlist "path\to\shortlist.txt"` to override the default shortlist.
-Stage F information always comes from the latest complete combined run; absent
-or invalid results are reported as unknown, without affecting scores. Each scorex
+Stage F information always comes from the latest complete combined run. Shapes
+it flags `BAD_CHORD` or `GEOMETRY_ERROR` are excluded before normalization;
+other results do not affect scores, and absent or invalid results are reported
+as unknown. Each scorex
 run writes `scorex_rankings.csv`, `scorex_shortlist.txt`, and
 `scorex_settings.json`, plus warnings in the run log. Existing `--stage score`
 and `score-f` continue to use their existing inputs and outputs.
@@ -231,8 +243,8 @@ save source geometry hashes, so changes to the ZIP since screening cannot be
 verified; use the original ZIP to reproduce the screened geometry.
 Missing or invalid geometries remain listed but disabled, with warnings, and
 cause a nonzero exit status. Airfoils without Stage F chord data remain disabled.
-`--stage plot` does not accept `--limit`; `--no-resume` bypasses the geometry
-cache.
+`--stage plot` does not accept `--limit`; `--no-resume` makes it normalize from
+the ZIP without opening the geometry cache.
 
 ## Compare cached polars
 
@@ -279,24 +291,34 @@ limits ZIP entries before shortlist filtering.
 
 The local `polar_cache.sqlite3` database reuses completed XFOIL polars across
 runs and stages when the airfoil bytes, XFOIL executable, Reynolds number, and
-command protocol match. Timeouts and process crashes are retried rather than
-cached. Stage B's overlapping Re=50,000 polar can reuse Stage 1's cached run.
-Stage C reuses the seven cached polars and reruns missing entries; failures or
-missing angles contribute zero and are logged. Use `--no-resume` to bypass
-the cache and run XFOIL again, including in Stage C.
+command protocol match. Stage B's overlapping Re=50,000 polar can reuse Stage
+1's cached run.
+
+Failures are cached as well: nonconvergence, rejected (unphysical, empty or
+malformed) polars, timeouts, XFOIL crashes, worker exceptions and coordinate
+errors. Later runs report the same flags and log messages without recomputing.
+A cached timeout stays in place even if you raise `--timeout`. Runs interrupted
+with Ctrl+C are not recorded.
+
+`--no-resume` ignores everything cached by earlier runs, recomputes, and
+overwrites the matching entries with the new results or errors. Within that one
+run, later stages still reuse what it has just computed. Entries it does not
+recompute are left unchanged. Use it (with the stage you want to retry) after a
+transient failure or when changing the timeout.
+
+Stage C reuses the seven cached polars and runs those not yet cached; failures
+or missing angles contribute zero and are logged.
 Stage D first reuses the standard polar at the optimum Re. If any required
 angle is missing, it runs an extended/retry polar, including angles beyond the
 standard -8 to +12 degree sweep. Its distinct command protocol is cached
-separately, without overwriting the standard polar. Timeouts and crashes are
-not cached; nonconvergent points are flagged and the airfoil fails Stage D.
-Stage E reuses the seven standard polars from SQLite, recomputing entries
+separately, without overwriting the standard polar. Nonconvergent points are
+flagged and the airfoil fails Stage D.
+Stage E reuses the seven standard polars from SQLite, computing entries
 missing from the cache. Nonconvergent Re results are flagged and do not
-disqualify an airfoil that has another positive CL result. `--no-resume`
-also bypasses the cache for Stage E.
+disqualify an airfoil that has another positive CL result.
 Stage F stores normalized geometry in a separate table of the same SQLite
 database, keyed by the source bytes and normalization version; dimensions
-can change without renormalizing. `--no-resume` bypasses both reads and writes
-for the polar and geometry caches and does not erase the database.
+can change without renormalizing.
 
 Stage B writes `stage_b_prefilter.csv`, `stage_b_checkpoint.jsonl`, and
 `stage_b_shortlist.txt` in the current run directory. SQLite stores the
@@ -315,6 +337,30 @@ Stage F writes `stage_f_results.csv`, `stage_f_checkpoint.jsonl`, and
 `stage_f_shortlist.txt`. The results include every requested name, pass/fail
 flags, original bounds, stations, and available thicknesses. The shortlist
 contains only passing names, in Stage E order.
+
+## Standalone XFOIL runner
+
+`run_xfoil_lau.py` runs one airfoil through XFOIL and writes an Excel workbook
+of CL and CD for the BEM spreadsheet. It is independent of the screening
+pipeline.
+
+Requirements: `openpyxl`, and XFOIL reachable as `xfoil` (the bundled
+`xfoil.exe` is found when you run from this folder).
+
+1. Set `AEROFOIL` at the top of the script to a `.dat` file name. The path is
+   relative to the folder you run from, so copy the file there first. Adjust
+   `RES`, `A_LO`, `A_HI` and `A_STEP` if needed.
+2. Run `.\.venv\Scripts\python.exe run_xfoil_lau.py`.
+
+It writes one `<airfoil>_Re<Re>.pol` per Reynolds number and
+`ETB2-<airfoil>-polars.xlsx`, with alpha down the rows, the CL columns by Re and
+then the CD columns by Re. It stops if a `.pol` file already exists, so move or
+rename old ones before rerunning. Each XFOIL run is limited to 60 seconds.
+A nonconverged angle is left blank.
+
+Its results may differ from the pipeline's: it sends a different XFOIL command
+script (no `VPAR` settings), does not reject physically implausible polars and
+does not use the cache.
 
 ## Circular-arc plates
 

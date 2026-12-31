@@ -24,6 +24,8 @@ button, select { margin: 0.3rem; padding: 0.3rem; }
 </head>
 <body>
 <h1>Cached polar comparison</h1>
+<!-- Page layout: run details, controls, six charts, a table, then the airfoil
+     checkboxes. The script at the bottom fills in everything empty here. -->
 <p id="source"></p>
 <p>Standard cached polars only; no XFOIL runs. Curves and maxima use accepted,
 sampled points, not interpolated values. Missing points and truncated sweeps can
@@ -48,12 +50,17 @@ printability, structural strength, or camber.</p>
 <h2>Airfoils</h2>
 <ul id="foils" class="controls"></ul>
 <script>
+// compare_polars.py replaces the placeholder below with the polar data (JSON).
+// Each foil has polars[Re] = {points: [[alpha, CL, CD], ...], peak_ratio, ...}
+// and problems[Re] = why that Re has no data.
 const data = __COMPARISON_DATA__;
 const ns = 'http://www.w3.org/2000/svg';
 const select = document.getElementById('reynolds');
 const foilList = document.getElementById('foils');
+// Step 1: show where the data came from.
 document.getElementById('source').textContent =
   `Shortlist: ${data.shortlist} | SHA-256: ${data.shortlist_sha256} | ZIP: ${data.archive}`;
+// Step 2: fill the Reynolds-number drop-down, starting at 50,000.
 data.reynolds.forEach(re => {
   const option = document.createElement('option');
   option.value = re; option.textContent = re.toLocaleString();
@@ -61,7 +68,10 @@ data.reynolds.forEach(re => {
 });
 select.value = '50000';
 
+// Step 3: one checkbox per airfoil. Stepping the hue by 137.508 degrees (the
+// golden angle) keeps neighbouring colours distinct.
 function color(i) { return `hsl(${Math.round(i * 137.508) % 360} 75% 38%)`; }
+// Only the first airfoil that has data is ticked when the page opens.
 let firstAvailable = true;
 data.foils.forEach((foil, i) => {
   const item = document.createElement('li');
@@ -79,6 +89,7 @@ data.foils.forEach((foil, i) => {
   item.append(label); foilList.append(item);
   box.addEventListener('change', redraw);
 });
+// Step 4: hook up the buttons and drop-down; any change redraws everything.
 const boxes = Array.from(foilList.querySelectorAll('input'));
 document.getElementById('show-all').addEventListener('click', () => {
   boxes.forEach(box => { if (!box.disabled) box.checked = true; }); redraw();
@@ -88,6 +99,7 @@ document.getElementById('hide-all').addEventListener('click', () => {
 });
 select.addEventListener('change', redraw);
 
+// Helpers: add() creates one SVG element; fmt() shows 4 significant figures.
 function add(parent, tag, attrs, text) {
   const el = document.createElementNS(ns, tag);
   Object.entries(attrs).forEach(([key, value]) => el.setAttribute(key, value));
@@ -98,11 +110,13 @@ function fmt(x) { return Number(Number(x).toPrecision(4)).toString(); }
 function draw(id, series, xLabel, yLabel) {
   const svg = document.getElementById(id);
   svg.replaceChildren(); svg.setAttribute('viewBox', '0 0 540 310');
+  // series = [{color, points}], where a null point marks a gap in the data.
   const points = series.flatMap(s => s.points.filter(p => p !== null));
   if (!points.length) {
     add(svg, 'text', {x: 270, y: 145, 'text-anchor': 'middle'}, 'No selected data');
     return;
   }
+  // Find the data limits and add a small margin around them.
   let xmin = Infinity, xmax = -Infinity, ymin = Infinity, ymax = -Infinity;
   points.forEach(([x, y]) => {
     xmin = Math.min(xmin, x); xmax = Math.max(xmax, x);
@@ -111,6 +125,7 @@ function draw(id, series, xLabel, yLabel) {
   const xpad = (xmax - xmin || Math.max(1, Math.abs(xmin))) * 0.05;
   const ypad = (ymax - ymin || Math.max(1, Math.abs(ymin))) * 0.07;
   xmin -= xpad; xmax += xpad; ymin -= ypad; ymax += ypad;
+  // px/py convert data values to pixels (SVG y grows downwards).
   const px = x => 65 + 455 * (x - xmin) / (xmax - xmin);
   const py = y => 260 - 235 * (y - ymin) / (ymax - ymin);
   for (let i = 0; i <= 4; i++) {
@@ -122,6 +137,8 @@ function draw(id, series, xLabel, yLabel) {
   }
   add(svg, 'text', {x: 292, y: 302, 'text-anchor': 'middle'}, xLabel);
   add(svg, 'text', {x: 14, y: 145, transform: 'rotate(-90 14 145)', 'text-anchor': 'middle'}, yLabel);
+  // Draw each series as separate pieces so that gaps are not bridged; a lone
+  // point becomes a dot.
   series.forEach(s => {
     let segment = [];
     function flush() {
@@ -136,6 +153,8 @@ function draw(id, series, xLabel, yLabel) {
     flush();
   });
 }
+// Turn polar rows into chart points. Index 0 = alpha, 1 = CL, 2 = CD, and
+// -1 = CL/CD. An angle jump above 0.51 degrees counts as a gap.
 function angularPoints(polar, xIndex, yIndex) {
   const points = [];
   let last = null;
@@ -147,6 +166,7 @@ function angularPoints(polar, xIndex, yIndex) {
   });
   return points;
 }
+// Step 5: rebuild the charts and table from the current selections.
 function redraw() {
   const re = select.value;
   const chosen = boxes.filter(box => box.checked && !box.disabled).map(box => Number(box.dataset.index));
@@ -156,6 +176,7 @@ function redraw() {
     const foil = data.foils[i], polar = foil.polars[re], lineColor = color(i);
     const tr = document.createElement('tr');
     let cells;
+    // The first four charts and the table row use the selected Re only.
     if (polar) {
       charts.ratio.push({color: lineColor, points: angularPoints(polar, 0, -1)});
       charts.lift.push({color: lineColor, points: angularPoints(polar, 0, 1)});
@@ -172,6 +193,7 @@ function redraw() {
     }
     cells.forEach(value => { const td = document.createElement('td'); td.textContent = value; tr.append(td); });
     table.append(tr);
+    // The last two charts plot one value per Re, across all Reynolds numbers.
     charts.peak.push({color: lineColor, points: data.reynolds.map(value =>
       foil.polars[value] ? [value, foil.polars[value].peak_ratio] : null)});
     charts.maxLift.push({color: lineColor, points: data.reynolds.map(value =>
@@ -184,6 +206,7 @@ function redraw() {
   draw('peak', charts.peak, 'Reynolds number', 'Peak CL/CD');
   draw('max-lift', charts.maxLift, 'Reynolds number', 'Maximum CL');
 }
+// Step 6: draw once when the page loads.
 redraw();
 </script>
 </body>
