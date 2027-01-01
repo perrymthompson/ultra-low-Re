@@ -18,3 +18,11 @@ stage1_prefilter.csv
 stage1_shortlist.txt
 airfoil_rankings.csv
 top10_polars/
+
+# Standalone XFOIL outputs written in the repository root
+/*.dat_Re[0-9]*.pol
+/ETB2-*.dat-polars.xlsx
+
+# SVG conversion diagnostic plot and temporary Excel lock files
+/mb_lr2_7_5_trace_selig_fixed.png
+~$*.xlsx
