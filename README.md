@@ -344,19 +344,24 @@ contains only passing names, in Stage E order.
 of CL and CD for the BEM spreadsheet. It is independent of the screening
 pipeline.
 
-Requirements: `openpyxl`, and XFOIL reachable as `xfoil` (the bundled
-`xfoil.exe` is found when you run from this folder).
+Requirements: `openpyxl`, and `xfoil.exe` beside the script or on `PATH`.
 
-1. Set `AEROFOIL` at the top of the script to a `.dat` file name. The path is
-   relative to the folder you run from, so copy the file there first. Adjust
-   `RES`, `A_LO`, `A_HI` and `A_STEP` if needed.
-2. Run `.\.venv\Scripts\python.exe run_xfoil_lau.py`.
+Pass the `.dat` file on the command line. Any path works, including one with
+spaces:
 
-It writes one `<airfoil>_Re<Re>.pol` per Reynolds number and
-`ETB2-<airfoil>-polars.xlsx`, with alpha down the rows, the CL columns by Re and
-then the CD columns by Re. It stops if a `.pol` file already exists, so move or
-rename old ones before rerunning. Each XFOIL run is limited to 60 seconds.
-A nonconverged angle is left blank.
+```powershell
+.\.venv\Scripts\python.exe run_xfoil_lau.py path\to\airfoil.dat
+```
+
+Adjust `RES`, `A_LO`, `A_HI` and `A_STEP` in the script if needed. A file with
+no title line is given one in a temporary copy; the original is not changed.
+Chord length and shape validity are not checked.
+
+It writes one `<file>.dat_Re<Re>.pol` per Reynolds number and
+`ETB2-<file>.dat-polars.xlsx` to the current folder, with alpha down the rows,
+the CL columns by Re and then the CD columns by Re. It stops if a `.pol` file
+already exists, so move or rename old ones before rerunning. Each XFOIL run is
+limited to 60 seconds. A nonconverged angle is left blank.
 
 Its results may differ from the pipeline's: it sends a different XFOIL command
 script (no `VPAR` settings), does not reject physically implausible polars and
